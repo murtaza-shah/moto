@@ -1,0 +1,481 @@
+import cdp
+import core.runner_machine
+import core.ui_ncm
+import core.ui_types
+import os_driver
+import std.Db
+import std.Fs
+import std.Json
+import std.Map
+import std.Net
+import std.Str
+import std.Test
+import store
+
+// Live Tier-0 (OS static hands) + Tier-1 (CDP Browser hands + F32x4 SIMD NCM) + Tier-2 (Surprise Guardrail & Crash-Proof Snapshots) executor!
+pub struct LiveRunResult {
+    run: runner_machine.WorkflowRun,
+    status: str,
+    tape_id: i64,
+}
+
+fn _resolve_step_value(step: ui_types.WorkflowStep, vars: Map<str, str>, clipboard: str) -> str {
+    if step.var_key != "" {
+        match Map.get(vars, step.var_key) {
+            Option.Some(v) => return v,
+            Option.None => {
+                if clipboard != "" {
+                    return clipboard
+                }
+            },
+        }
+    }
+    return step.value
+}
+
+fn _execute_from_state!(db: Db.Db, root: str, brain_in: ui_ncm.UiBrain, wf: ui_types.Workflow, run_in: runner_machine.WorkflowRun, cdp_url: str, dry_run: bool) -> Result<LiveRunResult, str> {
+    var run = run_in
+    var vars = run.ctx.vars
+    var recent: [ui_types.UiNode] = []
+    var cdp_opt: Option<cdp.CdpSession> = Option.None
+    defer {
+        match cdp_opt {
+            Option.Some(s) => cdp.close!(s),
+            Option.None => {},
+        }
+    }
+    var guard = 0
+    while guard < len(wf.steps) + 2 {
+        guard += 1
+        let step_idx = match run.state {
+            runner_machine.WorkflowRunState.Running(idx) => idx,
+            _ => break,
+        }
+        if step_idx < 0 || step_idx >= len(wf.steps) {
+            break
+        }
+        let step = wf.steps[step_idx]
+        if ui_types.is_static_step(step.kind) {
+            // Tier 0: deterministic static OS hands (FocusApp, StaticHotkey, ClipboardRead, ClipboardWrite)
+            if dry_run {
+                let note = "dry-run static ${ui_types.step_kind_tag(step.kind)}: ${step.intent}"
+                run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.StepOk(step.name, "", step.value, 0, Option.None, note)) {
+                    Result.Ok(r) => r,
+                    Result.Err(_) => run,
+                }
+                continue
+            }
+            match step.kind {
+                ui_types.StepKind.FocusApp => match os_driver.focus_app!(step.value) {
+                    Result.Ok(_) => {
+                        run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.StepOk(step.name, "", step.value, 0, Option.None, "focused app '${step.value}'")) {
+                            Result.Ok(r) => r,
+                            Result.Err(_) => run,
+                        }
+                    },
+                    Result.Err(e) => {
+                        run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.Abort(e)) {
+                            Result.Ok(r) => r,
+                            Result.Err(_) => run,
+                        }
+                    },
+                },
+                ui_types.StepKind.StaticHotkey => match os_driver.send_hotkey!(step.value) {
+                    Result.Ok(_) => {
+                        run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.StepOk(step.name, "", step.value, 0, Option.None, "sent hotkey '${step.value}'")) {
+                            Result.Ok(r) => r,
+                            Result.Err(_) => run,
+                        }
+                    },
+                    Result.Err(e) => {
+                        run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.Abort(e)) {
+                            Result.Ok(r) => r,
+                            Result.Err(_) => run,
+                        }
+                    },
+                },
+                ui_types.StepKind.ClipboardRead => match os_driver.clipboard_read!() {
+                    Result.Ok(txt) => {
+                        if step.var_key != "" {
+                            vars = Map.set(vars, step.var_key, txt)
+                        }
+                        run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.StepOk(step.name, "", "${len(txt)}B", 0, Option.Some(txt), "read ${len(txt)} bytes from clipboard")) {
+                            Result.Ok(r) => r,
+                            Result.Err(_) => run,
+                        }
+                    },
+                    Result.Err(e) => {
+                        run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.Abort(e)) {
+                            Result.Ok(r) => r,
+                            Result.Err(_) => run,
+                        }
+                    },
+                },
+                ui_types.StepKind.ClipboardWrite => {
+                    let payload = _resolve_step_value(step, vars, run.ctx.clipboard)
+                    match os_driver.clipboard_write!(payload) {
+                        Result.Ok(_) => {
+                            run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.StepOk(step.name, "", "${len(payload)}B", 0, Option.Some(payload), "wrote ${len(payload)} bytes to clipboard")) {
+                                Result.Ok(r) => r,
+                                Result.Err(_) => run,
+                            }
+                        },
+                        Result.Err(e) => {
+                            run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.Abort(e)) {
+                                Result.Ok(r) => r,
+                                Result.Err(_) => run,
+                            }
+                        },
+                    }
+                },
+                _ => {},
+            }
+            continue
+        }
+        // Tier 1 & 2: NCM-grounded live browser step via CDP WebSocket + Autoencoder Surprise Guardrail!
+        var sess_opt = cdp_opt
+        if match sess_opt {
+            Option.None => true,
+            Option.Some(_) => false,
+        } {
+            match cdp.connect_default!(cdp_url) {
+                Result.Ok(s) => {
+                    cdp_opt = Option.Some(s)
+                    sess_opt = Option.Some(s)
+                },
+                Result.Err(e) => {
+                    run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.Abort(e)) {
+                        Result.Ok(r) => r,
+                        Result.Err(_) => run,
+                    }
+                    break
+                },
+            }
+        }
+        let sess = match sess_opt {
+            Option.Some(s) => s,
+            Option.None => break,
+        }
+        let screen_opt = match cdp.capture_screen!(sess) {
+            Result.Ok(sc) => Option.Some(sc),
+            Result.Err(e) => {
+                run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.Abort(e)) {
+                    Result.Ok(r) => r,
+                    Result.Err(_) => run,
+                }
+                Option.None
+            },
+        }
+        let screen = match screen_opt {
+            Option.Some(sc) => sc,
+            Option.None => break,
+        }
+        let gr = ui_ncm.ground_step(brain_in, screen, step.intent, recent, step.max_surprise_pct, step.min_margin_pct, 3)
+        match gr.decision {
+            ui_types.MatchDecision.Proceed => {
+                let chosen = gr.top_nodes[0].node
+                recent = push(recent, chosen)
+                if !dry_run {
+                    let act_res = match step.kind {
+                        ui_types.StepKind.UiClick => cdp.click_node!(sess, chosen),
+                        ui_types.StepKind.UiFill => cdp.fill_node!(sess, chosen, _resolve_step_value(step, vars, run.ctx.clipboard)),
+                        ui_types.StepKind.UiPress => {
+                            let _ = cdp.click_node!(sess, chosen)?
+                            cdp.press_key!(sess, _resolve_step_value(step, vars, run.ctx.clipboard))
+                        },
+                        _ => Result.Ok(true),
+                    }
+                    match act_res {
+                        Result.Ok(_) => {},
+                        Result.Err(e) => {
+                            run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.Abort(e)) {
+                                Result.Ok(r) => r,
+                                Result.Err(_) => run,
+                            }
+                            break
+                        },
+                    }
+                }
+                let act_note = if dry_run {
+                    "dry-run: ${gr.reason}"
+                } else {
+                    gr.reason
+                }
+                run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.StepOk(step.name, chosen.id, chosen.label, gr.surprise_pct, Option.None, act_note)) {
+                    Result.Ok(r) => r,
+                    Result.Err(_) => run,
+                }
+            },
+            _ => {
+                run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.PauseRescue(step.name, ui_types.decision_tag(gr.decision), gr.reason, gr.surprise_pct)) {
+                    Result.Ok(r) => r,
+                    Result.Err(_) => run,
+                }
+            },
+        }
+    }
+    let status = match run.state {
+        runner_machine.WorkflowRunState.Done => "DONE",
+        runner_machine.WorkflowRunState.PausedForRescue(_,_,_) => "PAUSED_FOR_RESCUE",
+        runner_machine.WorkflowRunState.Failed(_) => "FAILED",
+        _ => "IDLE",
+    }
+    let snap = runner_machine.WorkflowRun.save(run)
+    let tape_id = store.record_run_snapshot!(db, wf.name, status, snap)
+    return Result.Ok(LiveRunResult {
+        run: run,
+        status: status,
+        tape_id: tape_id,
+    })
+}
+
+pub fn run_live!(db: Db.Db, root: str, wf: ui_types.Workflow, cdp_url: str, init_vars: Map<str, str>, dry_run: bool) -> Result<LiveRunResult, str> {
+    let brain = store.load_brain!(db, root)
+    var run = runner_machine.make_run(wf.name)
+    run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.Start(len(wf.steps), init_vars)) {
+        Result.Ok(r) => r,
+        Result.Err(_) => return Result.Err("failed to start workflow state machine"),
+    }
+    return _execute_from_state!(db, root, brain, wf, run, cdp_url, dry_run)
+}
+
+// Execute a single live NCM-grounded browser action (click / fill / press) with Autoencoder surprise guard!
+pub fn live_browser_act!(db: Db.Db, root: str, cdp_url: str, intent: str, action: str, value: str, max_surprise_pct: i64, min_margin_pct: i64) -> Result<(ui_types.GroundResult, bool), str> {
+    let sess = cdp.connect_default!(cdp_url)?
+    defer cdp.close!(sess)
+    let screen = cdp.capture_screen!(sess)?
+    let brain = store.load_brain!(db, root)
+    let gr = ui_ncm.ground_step(brain, screen, intent, [], max_surprise_pct, min_margin_pct, 5)
+    match gr.decision {
+        ui_types.MatchDecision.Proceed => {
+            let chosen = gr.top_nodes[0].node
+            let act_lo = Str.lower(Str.trim(action))
+            if act_lo == "fill" || act_lo == "type" {
+                let _ = cdp.fill_node!(sess, chosen, value)?
+            } else if act_lo == "press" {
+                let _ = cdp.click_node!(sess, chosen)?
+                let _ = cdp.press_key!(sess, if value != "" {
+                    value
+                } else {
+                    "Enter"
+                })?
+            } else {
+                let _ = cdp.click_node!(sess, chosen)?
+            }
+            return Result.Ok((gr, true))
+        },
+        _ => return Result.Ok((gr, false)),
+    }
+}
+
+// Load a paused WorkflowRun snapshot by tape_id, learn the rescued node online in <1ms, act on it, and resume!
+pub fn resume_after_rescue!(db: Db.Db, root: str, tape_id: i64, cdp_url: str, rescue_node_id: str) -> Result<LiveRunResult, str> {
+    let snap_raw = match store.load_run_snapshot!(db, tape_id) {
+        Option.Some(s) => s,
+        Option.None => return Result.Err("run tape #${tape_id} not found"),
+    }
+    let paused = runner_machine.WorkflowRun.load(snap_raw)?
+    let step_idx = match paused.state {
+        runner_machine.WorkflowRunState.PausedForRescue(idx,_,_) => idx,
+        _ => return Result.Err("run tape #${tape_id} is not paused for rescue"),
+    }
+    let wf = match store.load_workflow!(db, paused.ctx.workflow_name) {
+        Option.Some(w) => w,
+        Option.None => return Result.Err("workflow '${paused.ctx.workflow_name}' not found"),
+    }
+    if step_idx < 0 || step_idx >= len(wf.steps) {
+        return Result.Err("invalid paused step index ${step_idx}")
+    }
+    let step = wf.steps[step_idx]
+    let sess = cdp.connect_default!(cdp_url)?
+    let screen = cdp.capture_screen!(sess)?
+    var chosen_opt: Option<ui_types.UiNode> = Option.None
+    for n in screen.nodes {
+        if n.id == rescue_node_id {
+            chosen_opt = Option.Some(n)
+            break
+        }
+    }
+    let chosen = match chosen_opt {
+        Option.Some(n) => n,
+        Option.None => {
+            cdp.close!(sess)
+            return Result.Err("rescue node '${rescue_node_id}' not found on current browser screen")
+        },
+    }
+    // 1. Online <1ms learning from the rescue so moto won't pause here again!
+    var brain = store.load_brain!(db, root)
+    brain = ui_ncm.observe_step(brain, screen, step.intent, [], chosen.id)
+    let _ = store.save_brain!(db, root, brain)?
+    // 2. Execute the rescued action immediately
+    let act_res = match step.kind {
+        ui_types.StepKind.UiClick => cdp.click_node!(sess, chosen),
+        ui_types.StepKind.UiFill => cdp.fill_node!(sess, chosen, _resolve_step_value(step, paused.ctx.vars, paused.ctx.clipboard)),
+        ui_types.StepKind.UiPress => {
+            let _ = cdp.click_node!(sess, chosen)?
+            cdp.press_key!(sess, _resolve_step_value(step, paused.ctx.vars, paused.ctx.clipboard))
+        },
+        _ => Result.Ok(true),
+    }
+    cdp.close!(sess)
+    let _ = act_res?
+    let resumed = match runner_machine.WorkflowRun.send(paused, runner_machine.WorkflowRunEvent.ResumeAfterRescue(step.name, chosen.id, chosen.label)) {
+        Result.Ok(r) => r,
+        Result.Err(_) => return Result.Err("failed to resume workflow state machine"),
+    }
+    return _execute_from_state!(db, root, brain, wf, resumed, cdp_url, false)
+}
+
+fn test_live_runner_and_rescue_over_ws!() {
+    let tmp = match Fs.temp_dir!("moto-runner-ws-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir: ${e}")
+            return
+        },
+    }
+    defer Fs.remove_all!(tmp)
+    let db = match store.open_db!(tmp) {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("open_db: ${e}")
+            return
+        },
+    }
+    let scr = ui_types.UiScreen {
+        surface: "browser",
+        app: "Chrome",
+        title: "New Issue - Linear",
+        url: "http://127.0.0.1/new",
+        nodes: [ui_types.UiNode {
+            id: "desc",
+            role: "textbox",
+            label: "Add description...",
+            ancestor_path: "dialog > form",
+            siblings: "Title Create",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 100,
+            y: 150,
+            w: 400,
+            h: 120,
+        }, ui_types.UiNode {
+            id: "create",
+            role: "button",
+            label: "Create Issue",
+            ancestor_path: "dialog > footer",
+            siblings: "Cancel",
+            region: "bot-right",
+            enabled: true,
+            visible: true,
+            x: 420,
+            y: 310,
+            w: 120,
+            h: 36,
+        }],
+    }
+    var brain = ui_ncm.brain_new()
+    for _i in 3 {
+        brain = ui_ncm.observe_step(brain, scr, "ticket description textbox", [], "desc")
+        brain = ui_ncm.observe_step(brain, scr, "create issue submit button", [scr.nodes[0]], "create")
+    }
+    let _ = store.save_brain!(db, tmp, brain)
+    let wf = ui_types.Workflow {
+        name: "browser-ticket",
+        description: "Fill description and click submit over live CDP",
+        steps: [ui_types.WorkflowStep {
+            name: "fill_desc",
+            kind: ui_types.StepKind.UiFill,
+            intent: "ticket description textbox",
+            value: "",
+            var_key: "log",
+            surface: "browser",
+            max_surprise_pct: 55,
+            min_margin_pct: 10,
+        }, ui_types.WorkflowStep {
+            name: "click_submit",
+            kind: ui_types.StepKind.UiClick,
+            intent: "create issue submit button",
+            value: "",
+            var_key: "",
+            surface: "browser",
+            max_surprise_pct: 55,
+            min_margin_pct: 10,
+        }],
+    }
+    let _ = store.save_workflow!(db, wf)
+    let listener = match Net.listen!("127.0.0.1", 0) {
+        Result.Ok(l) => l,
+        Result.Err(e) => {
+            Test.fail!("listen: ${e}")
+            return
+        },
+    }
+    defer Net.listener_close!(listener)
+    let port = Net.listener_port(listener)
+    let scr_json = to_json(scr)
+    let srv_t = spawn || {
+        var inserted_text = ""
+        var click_count = 0
+        match Net.accept!(listener) {
+            Result.Ok(stream) => match Net.ws_accept!(stream) {
+                Result.Ok(ws) => {
+                    var n = 0
+                    while n < 20 {
+                        n += 1
+                        let rr = Net.ws_recv!(ws)
+                        match rr {
+                            Result.Ok(opt) => match opt {
+                                Option.Some(msg) => {
+                                    let txt = match msg {
+                                        Net.WsMessage.Text(t) => t,
+                                        Net.WsMessage.Binary(b) => b,
+                                    }
+                                    match Json.parse(txt) {
+                                        Result.Ok(req) => {
+                                            let id = Json.i64_or(req, "id", 0)
+                                            let meth = Json.str_or(req, "method", "")
+                                            if meth == "Input.insertText" {
+                                                inserted_text = Json.str_or(Json.get(req, "params"), "text", "")
+                                            }
+                                            if meth == "Input.dispatchMouseEvent" && Json.str_or(Json.get(req, "params"), "type", "") == "mousePressed" {
+                                                click_count += 1
+                                            }
+                                            let reply = if meth == "Runtime.evaluate" {
+                                                Json.object([Json.entry("id", Json.encode_i64(id)), Json.entry("result", Json.object([Json.entry("result", Json.object([Json.entry("type", Json.encode_str("string")), Json.entry("value", Json.encode_str(scr_json))]))]))])
+                                            } else {
+                                                Json.object([Json.entry("id", Json.encode_i64(id)), Json.entry("result", "{}")])
+                                            }
+                                            let _ = Net.ws_send_text!(ws, reply)
+                                        },
+                                        Result.Err(_) => break,
+                                    }
+                                },
+                                Option.None => break,
+                            },
+                            Result.Err(_) => break,
+                        }
+                    }
+                    Net.ws_close!(ws)
+                },
+                Result.Err(_) => {},
+            },
+            Result.Err(_) => {},
+        }
+        (inserted_text, click_count)
+    }
+    let vars = Map.set(Map.new(), "log", "panic: stack overflow at line 88")
+    let res = match run_live!(db, tmp, wf, "ws://127.0.0.1:${port}/page/1", vars, false) {
+        Result.Ok(r) => r,
+        Result.Err(e) => {
+            Test.fail!("run_live!: ${e}")
+            return
+        },
+    }
+    let (got_text, got_clicks) = task_join!(srv_t)
+    Test.assert_eq_str!(res.status, "DONE", "live workflow completed DONE over WS")
+    Test.assert_eq_str!(got_text, "panic: stack overflow at line 88", "dispatched exact variable text to browser")
+    Test.assert_eq_i64!(got_clicks, 2, "dispatched 2 live clicks (focus desc + click submit)")
+    Test.assert_true!(res.tape_id > 0, "persisted run snapshot tape_id")
+}

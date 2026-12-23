@@ -1,0 +1,347 @@
+import cdp
+import core.runner_machine
+import core.ui_ncm
+import core.ui_types
+import os_driver
+import runner
+import std.Fs
+import std.Json
+import std.Map
+import std.Math
+import std.Mcp
+import std.Str
+import std.Test
+import std.Time
+import store
+
+// JSON-RPC 2.0 stdio MCP server for moto — exposes System-1 local UI grounding,
+// autoencoder surprise detection, online <1ms learning, and hybrid workflow dry-runs.
+fn _resolve_root!(default_root: str, args: Json.Value) -> Result<str, str> {
+    let explicit = Str.trim(Json.str_or(args, "project_dir", ""))
+    return Mcp.resolve_workspace_root!(explicit, default_root)
+}
+
+fn _parse_screen_arg(args: Json.Value, key: str) -> Result<ui_types.UiScreen, str> {
+    if !Json.has(args, key) {
+        return Result.Err("missing required '${key}' object")
+    }
+    let raw = Json.stringify(Json.get(args, key))
+    return from_json<ui_types.UiScreen>(raw)
+}
+
+fn _parse_recent_nodes(args: Json.Value) -> [ui_types.UiNode] {
+    if !Json.has(args, "recent_nodes") {
+        return []
+    }
+    let raw = Json.stringify(Json.get(args, "recent_nodes"))
+    return match from_json<[ui_types.UiNode]>(raw) {
+        Result.Ok(xs) => xs,
+        Result.Err(_) => [],
+    }
+}
+
+fn _encode_ground_result(res: ui_types.GroundResult, query_us: i64) -> str {
+    var nodes_json: [str] = []
+    for rn in res.top_nodes {
+        nodes_json = push(nodes_json, Json.object([Json.entry("id", Json.encode_str(rn.node.id)), Json.entry("role", Json.encode_str(rn.node.role)), Json.entry("label", Json.encode_str(rn.node.label)), Json.entry("ancestor_path", Json.encode_str(rn.node.ancestor_path)), Json.entry("region", Json.encode_str(rn.node.region)), Json.entry("confidence_pct", Json.encode_i64(rn.confidence_pct)), Json.entry("score", Json.encode_f64(Math.floor(rn.score * 1000.0) / 1000.0)), Json.entry("reason", Json.encode_str(rn.reason))]))
+    }
+    return Json.object([Json.entry("decision", Json.encode_str(ui_types.decision_tag(res.decision))), Json.entry("surprise_pct", Json.encode_i64(res.surprise_pct)), Json.entry("margin_pct", Json.encode_i64(res.margin_pct)), Json.entry("query_us", Json.encode_i64(query_us)), Json.entry("reason", Json.encode_str(res.reason)), Json.entry("top_nodes", Json.array(nodes_json))])
+}
+
+pub fn build_server(default_root: str) -> Mcp.Server {
+    let s0 = Mcp.server("moto", "0.1.0")
+        |> Mcp.with_instructions("Local System-1 motor memory & Accessibility-Tree NCM automation engine. Ground UI intents in <2ms, detect unexpected modals via Masked Screen Autoencoder, and learn online from human/VLM rescues.")
+    let schema_list = Mcp.object_schema([Mcp.prop_str("project_dir", "Optional workspace root directory", false)])
+    let s1 = s0 |> Mcp.tool("moto_list", "List saved hybrid workflows and local F32x4 SIMD UiBrain stats.", schema_list, |args| => {
+        let root = _resolve_root!(default_root, args)?
+        let db = store.open_db!(root)?
+        let wfs = store.list_workflows!(db)
+        let brain = store.load_brain!(db, root)
+        var wf_js: [str] = []
+        for wf in wfs {
+            wf_js = push(wf_js, Json.object([Json.entry("name", Json.encode_str(wf.name)), Json.entry("description", Json.encode_str(wf.description)), Json.entry("step_count", Json.encode_i64(len(wf.steps)))]))
+        }
+        let payload = Json.object([Json.entry("workflows", Json.array(wf_js)), Json.entry("brain_steps", Json.encode_i64(Math.f64_to_i64(brain.step))), Json.entry("ae_steps", Json.encode_i64(Math.f64_to_i64(brain.ae_steps))), Json.entry("transitions_learned", Json.encode_i64(len(Map.entries(brain.transitions))))])
+        Result.Ok(Mcp.json_result(payload))
+    })
+    let schema_find = Mcp.object_schema([Mcp.prop_str("intent", "Natural-language step intent (e.g. 'ticket description textbox')", true), Mcp.prop_raw("screen", "{\"type\":\"object\",\"description\":\"UiScreen JSON with surface, app, title, url, and nodes[]\"}", true), Mcp.prop_raw("recent_nodes", "{\"type\":\"array\",\"description\":\"Optional last 1-3 UiNode objects interacted with\"}", false), Mcp.prop_int("max_surprise_pct", "Pause threshold for Masked Screen Autoencoder surprise (default 60)", false), Mcp.prop_int("min_margin_pct", "Minimum top-1 vs top-2 margin % to proceed safely (default 12)", false), Mcp.prop_int("top_k", "Number of candidate UI nodes to return (default 5)", false), Mcp.prop_str("project_dir", "Optional workspace root directory", false)])
+    let s2 = s1 |> Mcp.tool("moto_find", "Ground a UI intent against a live Accessibility/DOM screen snapshot in <2ms, returning top-K nodes, margin, and Masked Screen Autoencoder surprise decision.", schema_find, |args| => {
+        let root = _resolve_root!(default_root, args)?
+        let intent = Json.get_str(args, "intent")?
+        let screen = _parse_screen_arg(args, "screen")?
+        let recent = _parse_recent_nodes(args)
+        let max_surp = Json.i64_or(args, "max_surprise_pct", 60)
+        let min_marg = Json.i64_or(args, "min_margin_pct", 12)
+        let top_k = Json.i64_or(args, "top_k", 5)
+        let db = store.open_db!(root)?
+        let brain = store.load_brain!(db, root)
+        let t0 = Time.monotonic_ns!()
+        let res = ui_ncm.ground_step(brain, screen, intent, recent, max_surp, min_marg, top_k)
+        let qus = (Time.monotonic_ns!() - t0) / 1000
+        Result.Ok(Mcp.json_result(_encode_ground_result(res, qus)))
+    })
+    let schema_learn = Mcp.object_schema([Mcp.prop_str("intent", "Intent for this UI step", true), Mcp.prop_raw("screen", "{\"type\":\"object\",\"description\":\"UiScreen JSON where the action occurred\"}", true), Mcp.prop_str("chosen_node_id", "ID of the UiNode that succeeded (human demo or VLM rescue)", true), Mcp.prop_raw("recent_nodes", "{\"type\":\"array\",\"description\":\"Optional last 1-3 UiNode objects interacted with\"}", false), Mcp.prop_str("project_dir", "Optional workspace root directory", false)])
+    let s3 = s2 |> Mcp.tool("moto_learn", "Online <1ms contrastive NCM + Screen Autoencoder update from a verified human demo or VLM rescue, persisted to .moto/brain.weights.", schema_learn, |args| => {
+        let root = _resolve_root!(default_root, args)?
+        let intent = Json.get_str(args, "intent")?
+        let chosen_id = Json.get_str(args, "chosen_node_id")?
+        let screen = _parse_screen_arg(args, "screen")?
+        let recent = _parse_recent_nodes(args)
+        let db = store.open_db!(root)?
+        let brain = store.load_brain!(db, root)
+        let t0 = Time.monotonic_ns!()
+        let updated = ui_ncm.observe_step(brain, screen, intent, recent, chosen_id)
+        let _ = store.save_brain!(db, root, updated)?
+        let us = (Time.monotonic_ns!() - t0) / 1000
+        let payload = Json.object([Json.entry("learned", Json.encode_bool(true)), Json.entry("chosen_node_id", Json.encode_str(chosen_id)), Json.entry("brain_steps", Json.encode_i64(Math.f64_to_i64(updated.step))), Json.entry("update_us", Json.encode_i64(us))])
+        Result.Ok(Mcp.json_result(payload))
+    })
+    let schema_save = Mcp.object_schema([Mcp.prop_raw("workflow", "{\"type\":\"object\",\"description\":\"Full Workflow JSON with name, description, and steps[]\"}", true), Mcp.prop_str("project_dir", "Optional workspace root directory", false)])
+    let s4 = s3 |> Mcp.tool("moto_save_workflow", "Save a hybrid static + NCM-grounded Workflow into .moto/moto.db.", schema_save, |args| => {
+        let root = _resolve_root!(default_root, args)?
+        if !Json.has(args, "workflow") {
+            return Result.Err("missing required 'workflow' object")
+        }
+        let wf = from_json<ui_types.Workflow>(Json.stringify(Json.get(args, "workflow")))?
+        let db = store.open_db!(root)?
+        let _ = store.save_workflow!(db, wf)?
+        Result.Ok(Mcp.json_result(Json.object([Json.entry("saved", Json.encode_bool(true)), Json.entry("name", Json.encode_str(wf.name)), Json.entry("step_count", Json.encode_i64(len(wf.steps)))])))
+    })
+    let schema_dry = Mcp.object_schema([Mcp.prop_str("workflow_name", "Name of a saved workflow to dry-run", true), Mcp.prop_raw("screen", "{\"type\":\"object\",\"description\":\"Live or recorded UiScreen JSON for NCM-grounded steps\"}", true), Mcp.prop_str("clipboard", "Optional initial clipboard payload (e.g. error log)", false), Mcp.prop_str("project_dir", "Optional workspace root directory", false)])
+    let s5 = s4 |> Mcp.tool("moto_run_dry", "Dry-run a saved hybrid workflow through the crash-proof WorkflowRun state machine against a screen snapshot, pausing cleanly on surprise/ambiguity.", schema_dry, |args| => {
+        let root = _resolve_root!(default_root, args)?
+        let wf_name = Json.get_str(args, "workflow_name")?
+        let screen = _parse_screen_arg(args, "screen")?
+        let init_clip = Json.str_or(args, "clipboard", "")
+        let db = store.open_db!(root)?
+        let wf = match store.load_workflow!(db, wf_name) {
+            Option.Some(w) => w,
+            Option.None => return Result.Err("workflow '${wf_name}' not found"),
+        }
+        let brain = store.load_brain!(db, root)
+        let (final_run, status_tag) = run_workflow_dry(brain, wf, screen, init_clip)
+        let snap = runner_machine.WorkflowRun.save(final_run)
+        let tape_id = store.record_run_snapshot!(db, wf.name, status_tag, snap)
+        var step_js: [str] = []
+        for h in final_run.ctx.history {
+            step_js = push(step_js, Json.object([Json.entry("step_idx", Json.encode_i64(h.step_idx)), Json.entry("step_name", Json.encode_str(h.step_name)), Json.entry("decision", Json.encode_str(h.decision)), Json.entry("node_id", Json.encode_str(h.node_id)), Json.entry("node_label", Json.encode_str(h.node_label)), Json.entry("surprise_pct", Json.encode_i64(h.surprise_pct)), Json.entry("note", Json.encode_str(h.note))]))
+        }
+        let payload = Json.object([Json.entry("workflow", Json.encode_str(wf.name)), Json.entry("status", Json.encode_str(status_tag)), Json.entry("tape_id", Json.encode_i64(tape_id)), Json.entry("steps", Json.array(step_js))])
+        Result.Ok(Mcp.json_result(payload))
+    })
+    let schema_snap = Mcp.object_schema([Mcp.prop_str_enum("surface", "Target surface: 'browser' (Chrome CDP) or 'desktop' (OS accessibility)", ["browser", "desktop"], false), Mcp.prop_str("cdp_url", "Optional Chrome DevTools HTTP or WebSocket URL (default http://127.0.0.1:9222)", false)])
+    let s6 = s5 |> Mcp.tool("moto_snap", "Capture live actionable Accessibility/DOM nodes from Chrome (via CDP) or the active OS window — compact structured state instead of 2MB screenshots.", schema_snap, |args| => {
+        let surface = Json.str_or(args, "surface", "browser")
+        let cdp_url = Json.str_or(args, "cdp_url", cdp.DEFAULT_CDP_HTTP)
+        let scr = if surface == "desktop" {
+            os_driver.capture_desktop_screen!()?
+        } else {
+            let sess = cdp.connect_default!(cdp_url)?
+            defer cdp.close!(sess)
+            cdp.capture_screen!(sess)?
+        }
+        Result.Ok(Mcp.json_result(to_json(scr)))
+    })
+    let schema_act = Mcp.object_schema([Mcp.prop_str_enum("action", "Action to perform: click, fill, press, navigate, hotkey, focus_app, clipboard_read, clipboard_write", ["click", "fill", "press", "navigate", "hotkey", "focus_app", "clipboard_read", "clipboard_write"], true), Mcp.prop_str("intent", "Natural-language target intent for click/fill/press (e.g. 'create issue button')", false), Mcp.prop_str("value", "Text to fill, key/chord to press, URL to navigate, or app name to focus", false), Mcp.prop_str("cdp_url", "Optional Chrome DevTools HTTP or WebSocket URL (default http://127.0.0.1:9222)", false), Mcp.prop_int("max_surprise_pct", "Pause threshold for Autoencoder screen surprise (default 60)", false), Mcp.prop_int("min_margin_pct", "Minimum top-1 vs top-2 margin % (default 12)", false), Mcp.prop_str("project_dir", "Optional workspace root directory", false)])
+    let s7 = s6 |> Mcp.tool("moto_act", "Execute one live browser (NCM-grounded CDP click/fill/press/navigate) or desktop (hotkey/focus_app/clipboard) action with Autoencoder surprise guardrail.", schema_act, |args| => {
+        let root = _resolve_root!(default_root, args)?
+        let act = Str.lower(Str.trim(Json.get_str(args, "action")?))
+        let val = Json.str_or(args, "value", "")
+        let cdp_url = Json.str_or(args, "cdp_url", cdp.DEFAULT_CDP_HTTP)
+        if act == "clipboard_read" {
+            let txt = os_driver.clipboard_read!()?
+            return Result.Ok(Mcp.json_result(Json.object([Json.entry("executed", Json.encode_bool(true)), Json.entry("clipboard", Json.encode_str(txt))])))
+        }
+        if act == "clipboard_write" {
+            let _ = os_driver.clipboard_write!(val)?
+            return Result.Ok(Mcp.json_result(Json.object([Json.entry("executed", Json.encode_bool(true)), Json.entry("bytes", Json.encode_i64(len(val)))])))
+        }
+        if act == "focus_app" {
+            let _ = os_driver.focus_app!(val)?
+            return Result.Ok(Mcp.json_result(Json.object([Json.entry("executed", Json.encode_bool(true)), Json.entry("app", Json.encode_str(val))])))
+        }
+        if act == "hotkey" {
+            let _ = os_driver.send_hotkey!(val)?
+            return Result.Ok(Mcp.json_result(Json.object([Json.entry("executed", Json.encode_bool(true)), Json.entry("hotkey", Json.encode_str(val))])))
+        }
+        if act == "navigate" {
+            let sess = cdp.connect_default!(cdp_url)?
+            defer cdp.close!(sess)
+            let _ = cdp.navigate!(sess, val)?
+            return Result.Ok(Mcp.json_result(Json.object([Json.entry("executed", Json.encode_bool(true)), Json.entry("url", Json.encode_str(val))])))
+        }
+        let intent = Json.get_str(args, "intent")?
+        let max_surp = Json.i64_or(args, "max_surprise_pct", 60)
+        let min_marg = Json.i64_or(args, "min_margin_pct", 12)
+        let db = store.open_db!(root)?
+        let t0 = Time.monotonic_ns!()
+        let (gr, executed) = runner.live_browser_act!(db, root, cdp_url, intent, act, val, max_surp, min_marg)?
+        let qus = (Time.monotonic_ns!() - t0) / 1000
+        let payload = Json.object([Json.entry("executed", Json.encode_bool(executed)), Json.entry("action", Json.encode_str(act)), Json.entry("grounding", _encode_ground_result(gr, qus))])
+        Result.Ok(Mcp.json_result(payload))
+    })
+    let schema_run = Mcp.object_schema([Mcp.prop_str("workflow_name", "Name of a saved hybrid workflow to execute live", true), Mcp.prop_str("cdp_url", "Optional Chrome DevTools HTTP or WebSocket URL (default http://127.0.0.1:9222)", false), Mcp.prop_bool("dry_run", "If true, ground live browser nodes without dispatching real clicks/keys (default false)", false), Mcp.prop_str("project_dir", "Optional workspace root directory", false)])
+    let s8 = s7 |> Mcp.tool("moto_run", "Execute a saved hybrid workflow live across OS hands (focus/hotkey/clipboard) and Chrome CDP (NCM-grounded click/fill), pausing safely on high surprise with a resumable tape_id.", schema_run, |args| => {
+        let root = _resolve_root!(default_root, args)?
+        let wf_name = Json.get_str(args, "workflow_name")?
+        let cdp_url = Json.str_or(args, "cdp_url", cdp.DEFAULT_CDP_HTTP)
+        let dry = Json.bool_or(args, "dry_run", false)
+        let db = store.open_db!(root)?
+        let wf = match store.load_workflow!(db, wf_name) {
+            Option.Some(w) => w,
+            Option.None => return Result.Err("workflow '${wf_name}' not found"),
+        }
+        let res = runner.run_live!(db, root, wf, cdp_url, Map.new(), dry)?
+        var step_js: [str] = []
+        for h in res.run.ctx.history {
+            step_js = push(step_js, Json.object([Json.entry("step_idx", Json.encode_i64(h.step_idx)), Json.entry("step_name", Json.encode_str(h.step_name)), Json.entry("decision", Json.encode_str(h.decision)), Json.entry("node_id", Json.encode_str(h.node_id)), Json.entry("node_label", Json.encode_str(h.node_label)), Json.entry("surprise_pct", Json.encode_i64(h.surprise_pct)), Json.entry("note", Json.encode_str(h.note))]))
+        }
+        let payload = Json.object([Json.entry("workflow", Json.encode_str(wf.name)), Json.entry("status", Json.encode_str(res.status)), Json.entry("tape_id", Json.encode_i64(res.tape_id)), Json.entry("steps", Json.array(step_js))])
+        Result.Ok(Mcp.json_result(payload))
+    })
+    return s8
+}
+
+// Pure dry-run executor stepping through WorkflowRun (static steps + NCM-grounded UI steps).
+pub fn run_workflow_dry(brain: ui_ncm.UiBrain, wf: ui_types.Workflow, screen: ui_types.UiScreen, init_clip: str) -> (runner_machine.WorkflowRun, str) {
+    var run = runner_machine.make_run(wf.name)
+    run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.Start(len(wf.steps), Map.new())) {
+        Result.Ok(r) => r,
+        Result.Err(_) => run,
+    }
+    var recent: [ui_types.UiNode] = []
+    for step in wf.steps {
+        let is_running = match run.state {
+            runner_machine.WorkflowRunState.Running(_) => true,
+            _ => false,
+        }
+        if !is_running {
+            break
+        }
+        if ui_types.is_static_step(step.kind) {
+            let clip_opt = if step.kind == ui_types.StepKind.ClipboardRead {
+                Option.Some(init_clip)
+            } else {
+                Option.None
+            }
+            let note = "static ${ui_types.step_kind_tag(step.kind)}: ${step.intent}"
+            run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.StepOk(step.name, "", step.value, 0, clip_opt, note)) {
+                Result.Ok(r) => r,
+                Result.Err(_) => run,
+            }
+        } else {
+            let gr = ui_ncm.ground_step(brain, screen, step.intent, recent, step.max_surprise_pct, step.min_margin_pct, 3)
+            match gr.decision {
+                ui_types.MatchDecision.Proceed => {
+                    let chosen = gr.top_nodes[0].node
+                    recent = push(recent, chosen)
+                    run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.StepOk(step.name, chosen.id, chosen.label, gr.surprise_pct, Option.None, gr.reason)) {
+                        Result.Ok(r) => r,
+                        Result.Err(_) => run,
+                    }
+                },
+                _ => {
+                    run = match runner_machine.WorkflowRun.send(run, runner_machine.WorkflowRunEvent.PauseRescue(step.name, ui_types.decision_tag(gr.decision), gr.reason, gr.surprise_pct)) {
+                        Result.Ok(r) => r,
+                        Result.Err(_) => run,
+                    }
+                },
+            }
+        }
+    }
+    let status_tag = match run.state {
+        runner_machine.WorkflowRunState.Done => "DONE",
+        runner_machine.WorkflowRunState.PausedForRescue(_,_,_) => "PAUSED_FOR_RESCUE",
+        runner_machine.WorkflowRunState.Failed(_) => "FAILED",
+        _ => "IDLE",
+    }
+    return (run, status_tag)
+}
+
+pub fn serve_stdio!(default_root: str) -> Result<i64, str> {
+    let srv = build_server(default_root)
+    return Mcp.serve_stdio!(srv)
+}
+
+fn test_moto_mcp_e2e!() {
+    let tmp = match Fs.temp_dir!("moto-mcp-") {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("temp_dir: ${e}")
+            return
+        },
+    }
+    defer Fs.remove_all!(tmp)
+    let db = match store.open_db!(tmp) {
+        Result.Ok(d) => d,
+        Result.Err(e) => {
+            Test.fail!("open_db: ${e}")
+            return
+        },
+    }
+    let _ = store.save_workflow!(db, store.example_ticket_workflow())
+    let srv = build_server(tmp)
+    let sess = Mcp.new_session!()
+    // 1. initialize & tools/list
+    let init_r = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    Test.assert_contains!(init_r, "\"moto\"", "MCP serverInfo name")
+    let list_r = match Mcp.handle_line_with!(srv, sess, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}") {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    Test.assert_contains!(list_r, "moto_find", "exposes moto_find")
+    Test.assert_contains!(list_r, "moto_learn", "exposes moto_learn")
+    Test.assert_contains!(list_r, "moto_run_dry", "exposes moto_run_dry")
+    // 2. moto_learn online update + moto_find grounding via MCP
+    let scr = ui_types.UiScreen {
+        surface: "browser",
+        app: "Chrome",
+        title: "New Issue",
+        url: "https://linear.app/new",
+        nodes: [ui_types.UiNode {
+            id: "search",
+            role: "textbox",
+            label: "Search",
+            ancestor_path: "navbar",
+            siblings: "Home",
+            region: "top-left",
+            enabled: true,
+            visible: true,
+            x: 10,
+            y: 10,
+            w: 120,
+            h: 30,
+        }, ui_types.UiNode {
+            id: "desc",
+            role: "textbox",
+            label: "Description",
+            ancestor_path: "dialog > form",
+            siblings: "Title Submit",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 200,
+            y: 200,
+            w: 400,
+            h: 150,
+        }],
+    }
+    let learn_args = Json.object([Json.entry("intent", Json.encode_str("ticket description textbox")), Json.entry("chosen_node_id", Json.encode_str("desc")), Json.entry("screen", to_json(scr)), Json.entry("project_dir", Json.encode_str(tmp))])
+    let learn_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"moto_learn\",\"arguments\":${learn_args}}}"
+    let learn_r = match Mcp.handle_line_with!(srv, sess, learn_req) {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    Test.assert_contains!(learn_r, "learned", "moto_learn updated weights")
+    let find_args = Json.object([Json.entry("intent", Json.encode_str("ticket description textbox")), Json.entry("screen", to_json(scr)), Json.entry("project_dir", Json.encode_str(tmp))])
+    let find_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"moto_find\",\"arguments\":${find_args}}}"
+    let find_r = match Mcp.handle_line_with!(srv, sess, find_req) {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    Test.assert_contains!(find_r, "PROCEED", "moto_find returns PROCEED")
+    Test.assert_contains!(find_r, "desc", "moto_find grounds desc node")
+}

@@ -1,0 +1,996 @@
+import core.ui_types
+import std.Buf
+import std.Map
+import std.Math
+import std.Simd
+import std.Str
+
+// 100% Pure F32x4 SIMD Accessibility-Tree Next-Concept Model (NCM) + Masked Screen Autoencoder.
+// - Grounding: 512 -> 32 -> 512 low-rank residual LeakyReLU MLP (conditioned on intent + last 1..3 nodes)
+// - Guardrail: 512 -> 32 -> 512 Masked Screen Autoencoder (detects unexpected modals, 2FA, error toasts)
+// - Total persisted weights: 4 * 32 * 512 int16 = 131,088 bytes (~128 KiB on disk).
+pub const DIM: i64 = 512
+pub const RANK: i64 = 32
+pub const MAX_CANDS: i64 = 1024
+const WEIGHT_HEADER_BYTES: i64 = 16
+const WEIGHT_MAT_FLOATS: i64 = 16384 // RANK * DIM
+const WEIGHT_TOTAL_BYTES: i64 = 131088
+
+pub struct UiBrain {
+    step: f64,
+    ae_steps: f64,
+    // Low-rank residual NCM weights (512 -> 32 -> 512)
+    adap_u: F32Buf, // RANK * DIM
+    adap_v: F32Buf, // RANK * DIM
+    // Masked Screen Autoencoder weights (512 -> 32 -> 512)
+    ae_enc: F32Buf, // RANK * DIM
+    ae_dec: F32Buf, // RANK * DIM
+    // Learned step-transition affinity: "prev_sig -> next_sig" -> decayed weight
+    transitions: Map<str, f64>,
+    // Scratch SIMD buffers (zero allocations during forward/train)
+    node_vecs: F32Buf, // MAX_CANDS * DIM
+    q_vec: F32Buf, // DIM
+    ctx_vec: F32Buf, // DIM
+    pred_vec: F32Buf, // DIM
+    grad_out: F32Buf, // DIM
+    hid_pre: F32Buf, // RANK
+    hid_act: F32Buf, // RANK
+    ae_in: F32Buf, // DIM
+    ae_pre: F32Buf, // RANK
+    ae_hid: F32Buf, // RANK
+    ae_recon: F32Buf, // DIM
+    scores: F32Buf, // MAX_CANDS
+    bm25: F32Buf, // MAX_CANDS
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _simd_zero(buf: F32Buf, off: i64) {
+    var i = 0
+    while i < DIM {
+        Simd.store4(buf, off + i, Simd.zero())
+        i += 4
+    }
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _simd_dot(a: F32Buf, a_off: i64, b: F32Buf, b_off: i64) -> f64 {
+    var acc0 = Simd.zero()
+    var acc1 = Simd.zero()
+    var i = 0
+    while i < DIM {
+        acc0 = Simd.fma(Simd.load4(a, a_off + i), Simd.load4(b, b_off + i), acc0)
+        acc1 = Simd.fma(Simd.load4(a, a_off + i + 4), Simd.load4(b, b_off + i + 4), acc1)
+        i += 8
+    }
+    return Simd.hsum(Simd.add(acc0, acc1))
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _simd_norm_inplace(buf: F32Buf, off: i64) {
+    let n2 = _simd_dot(buf, off, buf, off)
+    if n2 <= 0.0000000001 {
+        return
+    }
+    let inv = Simd.splat(1.0 / Math.sqrt(n2))
+    var i = 0
+    while i < DIM {
+        Simd.store4(buf, off + i, Simd.mul(Simd.load4(buf, off + i), inv))
+        i += 4
+    }
+}
+
+@unchecked
+@fast_math
+pub fn brain_new() -> UiBrain {
+    let adap_u = Buf.f32_new(RANK * DIM)
+    let adap_v = Buf.f32_new(RANK * DIM)
+    let ae_enc = Buf.f32_new(RANK * DIM)
+    let ae_dec = Buf.f32_new(RANK * DIM)
+    // Identity-preserving init: adap_u starts at 0 so step-0 pred == norm(q_vec); adap_v & ae get deterministic small init
+    Buf.f32_zero(adap_u)
+    Buf.f32_zero(ae_dec)
+    var h = 2166136261
+    for i in WEIGHT_MAT_FLOATS {
+        h = Math.bit_xor(h, Math.ushr(h, 13)) * 16777619 + i * 2654435761
+        let u1 = Math.i64_to_f64(Math.bit_and(Math.ushr(h, 8), 65535)) / 65535.0
+        adap_v[i] = (u1 * 2.0 - 1.0) * 0.24
+        h = Math.bit_xor(h, Math.ushr(h, 15)) * 2246822519 + 19
+        let u2 = Math.i64_to_f64(Math.bit_and(Math.ushr(h, 8), 65535)) / 65535.0
+        ae_enc[i] = (u2 * 2.0 - 1.0) * 0.14
+    }
+    return UiBrain {
+        step: 0.0,
+        ae_steps: 0.0,
+        adap_u: adap_u,
+        adap_v: adap_v,
+        ae_enc: ae_enc,
+        ae_dec: ae_dec,
+        transitions: Map.new(),
+        node_vecs: Buf.f32_new(MAX_CANDS * DIM),
+        q_vec: Buf.f32_new(DIM),
+        ctx_vec: Buf.f32_new(DIM),
+        pred_vec: Buf.f32_new(DIM),
+        grad_out: Buf.f32_new(DIM),
+        hid_pre: Buf.f32_new(RANK),
+        hid_act: Buf.f32_new(RANK),
+        ae_in: Buf.f32_new(DIM),
+        ae_pre: Buf.f32_new(RANK),
+        ae_hid: Buf.f32_new(RANK),
+        ae_recon: Buf.f32_new(DIM),
+        scores: Buf.f32_new(MAX_CANDS),
+        bm25: Buf.f32_new(MAX_CANDS),
+    }
+}
+
+@unchecked
+@fast_math
+fn _hash_bytes(s: str, off: i64, n: i64, seed: i64) -> i64 {
+    var h = seed
+    var i = 0
+    while i < n {
+        let c = Str.byte_at(s, off + i)
+        h = Math.bit_xor(h, c) * 16777619
+        h = Math.bit_xor(h, Math.ushr(h, 13))
+        i += 1
+    }
+    return h
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _add_feat(dst: F32Buf, base: i64, h: i64, weight: f64) {
+    let b0 = Math.bit_and(h, 511)
+    let s0 = if Math.bit_and(Math.ushr(h, 9), 1) == 0 {
+        weight
+    } else {
+        -weight
+    }
+    dst[base + b0] = dst[base + b0] + s0
+    let h2 = Math.bit_xor(h, Math.ushr(h, 17)) * 2654435761
+    let b1 = Math.bit_and(h2, 511)
+    let s1 = if Math.bit_and(Math.ushr(h2, 10), 1) == 0 {
+        weight * 0.7
+    } else {
+        -weight * 0.7
+    }
+    dst[base + b1] = dst[base + b1] + s1
+}
+
+fn _tokenize(text: str, max_toks: i64) -> [str] {
+    let n = len(text)
+    var out: [str] = []
+    var start = -1
+    var i = 0
+    while i <= n {
+        var alnum = false
+        if i < n {
+            let b = Str.byte_at(text, i)
+            if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+                alnum = true
+            }
+        }
+        if alnum {
+            if start < 0 {
+                start = i
+            }
+        } else if start >= 0 {
+            let tlen = i - start
+            if tlen >= 2 {
+                let raw = Str.substr(text, start, tlen)
+                let lo = Str.lower(raw)
+                out = push(out, lo)
+                if len(out) >= max_toks {
+                    return out
+                }
+            }
+            start = -1
+        }
+        i += 1
+    }
+    return out
+}
+
+@unchecked
+@fast_math
+fn _embed_field(dst: F32Buf, base: i64, prefix: str, text: str, weight: f64, idf: Map<str, f64>, with_trigrams: bool) {
+    let toks = _tokenize(text, 32)
+    for tok in toks {
+        let tlen = len(tok)
+        if tlen < 2 {
+            continue
+        }
+        let w_idf = Map.get_or(idf, tok, 2.2)
+        let w = weight * w_idf
+        // Namespaced feature (e.g. "role:button") + unnamespaced semantic token
+        let ns = "${prefix}:${tok}"
+        _add_feat(dst, base, _hash_bytes(ns, 0, len(ns), 2166136261), w)
+        _add_feat(dst, base, _hash_bytes(tok, 0, tlen, 16777619), w * 0.55)
+        if with_trigrams && tlen >= 4 {
+            var g = 0
+            while g + 3 <= tlen {
+                _add_feat(dst, base, _hash_bytes(tok, g, 3, 1315423911), w * 0.22)
+                g += 1
+            }
+        }
+    }
+}
+
+// Stable semantic signature for a UI node (used for learned step-to-step transition edges).
+pub fn node_signature(n: ui_types.UiNode) -> str {
+    return "${Str.lower(Str.trim(n.role))}|${Str.lower(Str.trim(n.label))}|${Str.lower(Str.trim(n.ancestor_path))}"
+}
+
+fn _compute_screen_idf(nodes: [ui_types.UiNode]) -> Map<str, f64> {
+    var df: Map<str, i64> = Map.new()
+    let n_f = Math.max_f64(Math.i64_to_f64(len(nodes)), 1.0)
+    for node in nodes {
+        let combined = "${node.role} ${node.label} ${node.ancestor_path} ${node.siblings} ${node.region}"
+        var seen: Map<str, bool> = Map.new()
+        for t in _tokenize(combined, 48) {
+            if !Map.has(seen, t) {
+                seen = Map.set(seen, t, true)
+                df = Map.set(df, t, Map.get_or(df, t, 0) + 1)
+            }
+        }
+    }
+    var idf: Map<str, f64> = Map.new()
+    for kv in Map.entries(df) {
+        idf = Map.set(idf, kv.0, Math.log(1.0 + n_f / (1.0 + Math.i64_to_f64(kv.1))))
+    }
+    return idf
+}
+
+@unchecked
+@fast_math
+fn _embed_node(dst: F32Buf, base: i64, n: ui_types.UiNode, idf: Map<str, f64>) {
+    _simd_zero(dst, base)
+    _embed_field(dst, base, "role", n.role, 2.2, idf, false)
+    _embed_field(dst, base, "lbl", n.label, 2.1, idf, true)
+    _embed_field(dst, base, "anc", n.ancestor_path, 1.35, idf, false)
+    _embed_field(dst, base, "sib", n.siblings, 0.85, idf, false)
+    _embed_field(dst, base, "reg", n.region, 0.75, idf, false)
+    _simd_norm_inplace(dst, base)
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _ncm_forward(b: UiBrain) {
+    for r in RANK {
+        let p = _simd_dot(b.adap_v, r * DIM, b.q_vec, 0)
+        b.hid_pre[r] = p
+        b.hid_act[r] = if p > 0.0 {
+            p
+        } else {
+            p * 0.1
+        }
+    }
+    var i = 0
+    while i < DIM {
+        var acc = Simd.load4(b.q_vec, i)
+        for r in RANK {
+            acc = Simd.fma(Simd.load4(b.adap_u, r * DIM + i), Simd.splat(b.hid_act[r]), acc)
+        }
+        Simd.store4(b.pred_vec, i, acc)
+        i += 4
+    }
+    _simd_norm_inplace(b.pred_vec, 0)
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _ncm_train_pair(b: UiBrain, pos_off: i64, neg_off: i64, lr: f64) {
+    let v_06 = Simd.splat(0.6)
+    var i = 0
+    while i < DIM {
+        let pos = Simd.load4(b.node_vecs, pos_off + i)
+        let neg = Simd.load4(b.node_vecs, neg_off + i)
+        let pred = Simd.load4(b.pred_vec, i)
+        let pull = Simd.sub(pos, pred)
+        let contrast = Simd.mul(Simd.sub(pos, neg), v_06)
+        Simd.store4(b.grad_out, i, Simd.add(pull, contrast))
+        i += 4
+    }
+    let v_dec = Simd.splat(0.996)
+    for r in RANK {
+        let roff = r * DIM
+        let ut_g = _simd_dot(b.adap_u, roff, b.grad_out, 0)
+        let slope = if b.hid_pre[r] > 0.0 {
+            1.0
+        } else {
+            0.1
+        }
+        let vh = Simd.splat(lr * b.hid_act[r])
+        let vu = Simd.splat(lr * ut_g * slope)
+        var d = 0
+        while d < DIM {
+            Simd.store4(b.adap_u, roff + d, Simd.mul(Simd.fma(Simd.load4(b.grad_out, d), vh, Simd.load4(b.adap_u, roff + d)), v_dec))
+            Simd.store4(b.adap_v, roff + d, Simd.mul(Simd.fma(Simd.load4(b.q_vec, d), vu, Simd.load4(b.adap_v, roff + d)), v_dec))
+            d += 4
+        }
+    }
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _ae_forward(b: UiBrain) {
+    for r in RANK {
+        let p = _simd_dot(b.ae_enc, r * DIM, b.ae_in, 0)
+        b.ae_pre[r] = p
+        b.ae_hid[r] = if p > 0.0 {
+            p
+        } else {
+            p * 0.1
+        }
+    }
+    _simd_zero(b.ae_recon, 0)
+    for r in RANK {
+        let vh = Simd.splat(b.ae_hid[r])
+        let roff = r * DIM
+        var i = 0
+        while i < DIM {
+            Simd.store4(b.ae_recon, i, Simd.fma(Simd.load4(b.ae_dec, roff + i), vh, Simd.load4(b.ae_recon, i)))
+            i += 4
+        }
+    }
+    _simd_norm_inplace(b.ae_recon, 0)
+}
+
+@no_alloc
+@unchecked
+@fast_math
+fn _ae_train_step(b: UiBrain, lr: f64) {
+    _ae_forward(b)
+    var i = 0
+    while i < DIM {
+        Simd.store4(b.grad_out, i, Simd.sub(Simd.load4(b.ae_in, i), Simd.load4(b.ae_recon, i)))
+        i += 4
+    }
+    let v_dec = Simd.splat(0.999)
+    for r in RANK {
+        let roff = r * DIM
+        let dt_e = _simd_dot(b.ae_dec, roff, b.grad_out, 0)
+        let slope = if b.ae_pre[r] > 0.0 {
+            1.0
+        } else {
+            0.1
+        }
+        let vh = Simd.splat(lr * b.ae_hid[r])
+        let ve = Simd.splat(lr * dt_e * slope)
+        var d = 0
+        while d < DIM {
+            Simd.store4(b.ae_dec, roff + d, Simd.mul(Simd.fma(Simd.load4(b.grad_out, d), vh, Simd.load4(b.ae_dec, roff + d)), v_dec))
+            Simd.store4(b.ae_enc, roff + d, Simd.mul(Simd.fma(Simd.load4(b.ae_in, d), ve, Simd.load4(b.ae_enc, roff + d)), v_dec))
+            d += 4
+        }
+    }
+}
+
+@unchecked
+@fast_math
+fn _build_screen_fingerprint(b: UiBrain, screen: ui_types.UiScreen, n_cands: i64, idf: Map<str, f64>) {
+    _simd_zero(b.ae_in, 0)
+    // Include app + title + URL + sum of all actionable node vectors on screen
+    _embed_field(b.ae_in, 0, "app", "${screen.app} ${screen.title} ${screen.url}", 1.8, idf, false)
+    for ci in n_cands {
+        let coff = ci * DIM
+        var i = 0
+        while i < DIM {
+            Simd.store4(b.ae_in, i, Simd.add(Simd.load4(b.ae_in, i), Simd.load4(b.node_vecs, coff + i)))
+            i += 4
+        }
+    }
+    _simd_norm_inplace(b.ae_in, 0)
+}
+
+@unchecked
+@fast_math
+fn _build_query_vec(b: UiBrain, intent: str, recent_nodes: [ui_types.UiNode], idf: Map<str, f64>) {
+    _simd_zero(b.q_vec, 0)
+    _embed_field(b.q_vec, 0, "lbl", intent, 2.0, idf, true)
+    _embed_field(b.q_vec, 0, "role", intent, 1.5, idf, false)
+    _embed_field(b.q_vec, 0, "anc", intent, 1.1, idf, false)
+    _embed_field(b.q_vec, 0, "reg", intent, 0.7, idf, false)
+    let nr = len(recent_nodes)
+    if nr > 0 {
+        var w = 0.45
+        var ri = nr - 1
+        var cnt = 0
+        while ri >= 0 && cnt < 3 {
+            _embed_node(b.ctx_vec, 0, recent_nodes[ri], idf)
+            let vw = Simd.splat(w)
+            var i = 0
+            while i < DIM {
+                Simd.store4(b.q_vec, i, Simd.fma(Simd.load4(b.ctx_vec, i), vw, Simd.load4(b.q_vec, i)))
+                i += 4
+            }
+            w *= 0.6
+            ri -= 1
+            cnt += 1
+        }
+    }
+    _simd_norm_inplace(b.q_vec, 0)
+}
+
+fn _score_lexical(b: UiBrain, cands: [ui_types.UiNode], intent: str, idf: Map<str, f64>) {
+    let qtoks = _tokenize(intent, 24)
+    let n = len(cands)
+    for i in n {
+        let nd = cands[i]
+        let lbl_lo = Str.lower(nd.label)
+        let role_lo = Str.lower(nd.role)
+        let anc_lo = Str.lower("${nd.ancestor_path} ${nd.region}")
+        var s = 0.0
+        for qt in qtoks {
+            let w = Map.get_or(idf, qt, 1.8)
+            if Str.contains(lbl_lo, qt) {
+                s += w * 2.4
+            }
+            if Str.contains(role_lo, qt) {
+                s += w * 1.4
+            }
+            if Str.contains(anc_lo, qt) {
+                s += w * 0.9
+            }
+        }
+        // Soft saturation prevents a weak incidental hit from being stretched to 1.0 when labels drift!
+        b.bm25[i] = if s > 0.0 {
+            s / (s + 5.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+// Compute Screen Surprise (0..99) using the Masked Screen Autoencoder.
+// Before the autoencoder has seen normal screens (ae_steps < 2), returns a neutral low baseline (12%).
+@unchecked
+@fast_math
+pub fn screen_surprise_pct(b: UiBrain, screen: ui_types.UiScreen) -> i64 {
+    if b.ae_steps < 2.0 {
+        return 12
+    }
+    let cands = ui_types.filter_actionable_nodes(screen.nodes)
+    let nc = Math.min_i64(len(cands), MAX_CANDS)
+    if nc == 0 {
+        return 85
+    }
+    let idf = _compute_screen_idf(cands)
+    for i in nc {
+        _embed_node(b.node_vecs, i * DIM, cands[i], idf)
+    }
+    _build_screen_fingerprint(b, screen, nc, idf)
+    _ae_forward(b)
+    let cos = Math.clamp(_simd_dot(b.ae_in, 0, b.ae_recon, 0), 0.0, 1.0)
+    return Math.f64_to_i64(Math.clamp((1.0 - cos) * 115.0, 1.0, 99.0))
+}
+
+// Ground a workflow step intent against live Accessibility/DOM nodes with top-1/top-2 margin & Autoencoder surprise guardrails.
+@unchecked
+@fast_math
+pub fn ground_step(b: UiBrain, screen: ui_types.UiScreen, intent: str, recent_nodes: [ui_types.UiNode], max_surprise_pct: i64, min_margin_pct: i64, top_k: i64) -> ui_types.GroundResult {
+    let cands = ui_types.filter_actionable_nodes(screen.nodes)
+    let nc = Math.min_i64(len(cands), MAX_CANDS)
+    if nc == 0 {
+        return ui_types.GroundResult {
+            decision: ui_types.MatchDecision.NoMatch,
+            top_nodes: [],
+            margin_pct: 0,
+            surprise_pct: 90,
+            reason: "no actionable UI nodes on screen",
+        }
+    }
+    let idf = _compute_screen_idf(cands)
+    for i in nc {
+        _embed_node(b.node_vecs, i * DIM, cands[i], idf)
+    }
+    // 1. Autoencoder screen-surprise guardrail
+    _build_screen_fingerprint(b, screen, nc, idf)
+    var surp_pct = 12
+    if b.ae_steps >= 2.0 {
+        _ae_forward(b)
+        let cos = Math.clamp(_simd_dot(b.ae_in, 0, b.ae_recon, 0), 0.0, 1.0)
+        surp_pct = Math.f64_to_i64(Math.clamp((1.0 - cos) * 115.0, 1.0, 99.0))
+    }
+    // 2. NCM forward pass + lexical BM25 + learned transition affinity
+    _build_query_vec(b, intent, recent_nodes, idf)
+    _ncm_forward(b)
+    _score_lexical(b, cands, intent, idf)
+    let last_sig = if len(recent_nodes) > 0 {
+        node_signature(recent_nodes[len(recent_nodes) - 1])
+    } else {
+        ""
+    }
+    for i in nc {
+        let s_ncm = Math.max_f64(_simd_dot(b.pred_vec, 0, b.node_vecs, i * DIM), 0.0)
+        let s_bm = b.bm25[i]
+        var s_tr = 0.0
+        if last_sig != "" {
+            let tk = "${last_sig}=>${node_signature(cands[i])}"
+            let tw = Map.get_or(b.transitions, tk, 0.0)
+            if tw > 0.0 {
+                s_tr = Math.min_f64(tw / (tw + 1.5), 1.0)
+            }
+        }
+        b.scores[i] = s_ncm * 1.15 + s_bm * 0.75 + s_tr * 0.65
+    }
+    let want = Math.min_i64(Math.max_i64(top_k, 2), nc)
+    var picked: [i64] = []
+    for _slot in want {
+        var best = -1
+        var best_s = -999.0
+        for i in nc {
+            var seen = false
+            for p in picked {
+                if p == i {
+                    seen = true
+                }
+            }
+            if !seen && b.scores[i] > best_s {
+                best_s = b.scores[i]
+                best = i
+            }
+        }
+        if best >= 0 {
+            picked = push(picked, best)
+        }
+    }
+    var ranked: [ui_types.RankedUiNode] = []
+    for idx in picked {
+        let sc = b.scores[idx]
+        let conf = Math.f64_to_i64(Math.clamp(25.0 + sc * 42.0, 5.0, 99.0))
+        let rsn = if b.bm25[idx] >= 0.60 {
+            "ncm+lexical"
+        } else {
+            "ncm-concept"
+        }
+        ranked = push(ranked, ui_types.RankedUiNode {
+            node: cands[idx],
+            score: sc,
+            confidence_pct: conf,
+            reason: rsn,
+        })
+    }
+    let top1 = ranked[0].score
+    let top2 = if len(ranked) >= 2 {
+        ranked[1].score
+    } else {
+        0.0
+    }
+    let margin_pct = if top1 > 0.0001 {
+        Math.f64_to_i64(Math.clamp(((top1 - top2) / Math.max_f64(top1, 0.5)) * 100.0, 0.0, 100.0))
+    } else {
+        0
+    }
+    let eff_max_surp = if max_surprise_pct > 0 {
+        max_surprise_pct
+    } else {
+        60
+    }
+    let eff_min_margin = if min_margin_pct > 0 {
+        min_margin_pct
+    } else {
+        12
+    }
+    if surp_pct >= eff_max_surp {
+        return ui_types.GroundResult {
+            decision: ui_types.MatchDecision.SurprisingScreen,
+            top_nodes: ranked,
+            margin_pct: margin_pct,
+            surprise_pct: surp_pct,
+            reason: "screen surprise ${surp_pct}% >= ${eff_max_surp}% (possible popup/2FA/layout change)",
+        }
+    }
+    if top1 < 0.28 {
+        return ui_types.GroundResult {
+            decision: ui_types.MatchDecision.NoMatch,
+            top_nodes: ranked,
+            margin_pct: margin_pct,
+            surprise_pct: surp_pct,
+            reason: "no UI node matched intent '${intent}' strongly enough",
+        }
+    }
+    if len(ranked) >= 2 && margin_pct < eff_min_margin {
+        return ui_types.GroundResult {
+            decision: ui_types.MatchDecision.Ambiguous,
+            top_nodes: ranked,
+            margin_pct: margin_pct,
+            surprise_pct: surp_pct,
+            reason: "ambiguous top-2 margin (${margin_pct}% < ${eff_min_margin}%) between '${ranked[0].node.label}' and '${ranked[1].node.label}'",
+        }
+    }
+    return ui_types.GroundResult {
+        decision: ui_types.MatchDecision.Proceed,
+        top_nodes: ranked,
+        margin_pct: margin_pct,
+        surprise_pct: surp_pct,
+        reason: "grounded '${ranked[0].node.label}' (${ranked[0].confidence_pct}%, margin ${margin_pct}%, surprise ${surp_pct}%)",
+    }
+}
+
+// Online <1ms learning from one verified human or VLM step:
+// 1) Hard-negative contrastive NCM update pushing `chosen_node_id` above the strongest distractor on this screen
+// 2) Masked Screen Autoencoder update learning this screen as normal
+// 3) Step-to-step transition affinity update
+@unchecked
+@fast_math
+pub fn observe_step(b: UiBrain, screen: ui_types.UiScreen, intent: str, recent_nodes: [ui_types.UiNode], chosen_node_id: str) -> UiBrain {
+    let cands = ui_types.filter_actionable_nodes(screen.nodes)
+    let nc = Math.min_i64(len(cands), MAX_CANDS)
+    var pos_idx = -1
+    for i in nc {
+        if cands[i].id == chosen_node_id {
+            pos_idx = i
+            break
+        }
+    }
+    if pos_idx < 0 {
+        return b
+    }
+    let idf = _compute_screen_idf(cands)
+    for i in nc {
+        _embed_node(b.node_vecs, i * DIM, cands[i], idf)
+    }
+    // 1. Train Masked Screen Autoencoder (2 passes so normal screen converges rapidly!)
+    _build_screen_fingerprint(b, screen, nc, idf)
+    _ae_train_step(b, 0.24)
+    _ae_train_step(b, 0.18)
+    // 2. Hard-negative contrastive NCM training
+    _build_query_vec(b, intent, recent_nodes, idf)
+    if nc >= 2 {
+        for _pass in 3 {
+            _ncm_forward(b)
+            var hard_neg = -1
+            var hard_s = -999.0
+            for i in nc {
+                if i != pos_idx {
+                    let sc = _simd_dot(b.pred_vec, 0, b.node_vecs, i * DIM)
+                    if sc > hard_s {
+                        hard_s = sc
+                        hard_neg = i
+                    }
+                }
+            }
+            if hard_neg >= 0 {
+                _ncm_train_pair(b, pos_idx * DIM, hard_neg * DIM, 0.24)
+            }
+        }
+    }
+    // 3. Record transition edge from previous node -> chosen node
+    var trs = b.transitions
+    if len(recent_nodes) > 0 {
+        let prev_sig = node_signature(recent_nodes[len(recent_nodes) - 1])
+        let cur_sig = node_signature(cands[pos_idx])
+        let tk = "${prev_sig}=>${cur_sig}"
+        trs = Map.set(trs, tk, Map.get_or(trs, tk, 0.0) * 0.98 + 1.0)
+    }
+    return UiBrain {
+        ..b,
+        step: b.step + 1.0,
+        ae_steps: b.ae_steps + 2.0,
+        transitions: trs,
+    }
+}
+
+// ---------- Compact 128 KiB int16 Fixed-Point Weight Serialization ("MOT1") ----------
+@unchecked
+@fast_math
+fn _pack_f32_i16(dst: U8Buf, byte_off: i64, src: F32Buf, count: i64) {
+    for i in count {
+        let v = Math.clamp(src[i], -3.999, 3.999)
+        var q = Math.f64_to_i64(Math.floor(v * 8192.0 + 0.5))
+        if q < -32767 {
+            q = -32767
+        }
+        if q > 32767 {
+            q = 32767
+        }
+        let u = Math.bit_and(q, 65535)
+        let bo = byte_off + i * 2
+        dst[bo] = Math.bit_and(u, 255)
+        dst[bo + 1] = Math.bit_and(Math.ushr(u, 8), 255)
+    }
+}
+
+@unchecked
+@fast_math
+fn _unpack_f32_i16(dst: F32Buf, src: U8Buf, byte_off: i64, count: i64) {
+    for i in count {
+        let bo = byte_off + i * 2
+        var u = Math.bit_or(src[bo], Math.shl(src[bo + 1], 8))
+        if u >= 32768 {
+            u -= 65536
+        }
+        dst[i] = Math.i64_to_f64(u) / 8192.0
+    }
+}
+
+fn _write_u32(dst: U8Buf, off: i64, v_in: i64) {
+    let v = if v_in < 0 {
+        0
+    } else {
+        v_in
+    }
+    dst[off] = Math.bit_and(v, 255)
+    dst[off + 1] = Math.bit_and(Math.ushr(v, 8), 255)
+    dst[off + 2] = Math.bit_and(Math.ushr(v, 16), 255)
+    dst[off + 3] = Math.bit_and(Math.ushr(v, 24), 255)
+}
+
+fn _read_u32(src: U8Buf, off: i64) -> i64 {
+    return Math.bit_or(Math.bit_or(src[off], Math.shl(src[off + 1], 8)), Math.bit_or(Math.shl(src[off + 2], 16), Math.shl(src[off + 3], 24)))
+}
+
+pub fn pack_weights(b: UiBrain) -> U8Buf {
+    let raw = Buf.u8_new(WEIGHT_TOTAL_BYTES)
+    // Magic "MOT1" + version 1
+    raw[0] = 77
+    raw[1] = 79
+    raw[2] = 84
+    raw[3] = 49
+    raw[4] = 1
+    raw[5] = 0
+    raw[6] = 0
+    raw[7] = 0
+    _write_u32(raw, 8, Math.f64_to_i64(b.step))
+    _write_u32(raw, 12, Math.f64_to_i64(b.ae_steps))
+    let stride = WEIGHT_MAT_FLOATS * 2
+    _pack_f32_i16(raw, WEIGHT_HEADER_BYTES, b.adap_u, WEIGHT_MAT_FLOATS)
+    _pack_f32_i16(raw, WEIGHT_HEADER_BYTES + stride, b.adap_v, WEIGHT_MAT_FLOATS)
+    _pack_f32_i16(raw, WEIGHT_HEADER_BYTES + stride * 2, b.ae_enc, WEIGHT_MAT_FLOATS)
+    _pack_f32_i16(raw, WEIGHT_HEADER_BYTES + stride * 3, b.ae_dec, WEIGHT_MAT_FLOATS)
+    return raw
+}
+
+pub fn unpack_weights(b: UiBrain, raw: U8Buf) -> (UiBrain, bool) {
+    if len(raw) != WEIGHT_TOTAL_BYTES {
+        return (b, false)
+    }
+    if raw[0] != 77 || raw[1] != 79 || raw[2] != 84 || raw[3] != 49 || raw[4] != 1 {
+        return (b, false)
+    }
+    let step_i = _read_u32(raw, 8)
+    let ae_i = _read_u32(raw, 12)
+    let stride = WEIGHT_MAT_FLOATS * 2
+    _unpack_f32_i16(b.adap_u, raw, WEIGHT_HEADER_BYTES, WEIGHT_MAT_FLOATS)
+    _unpack_f32_i16(b.adap_v, raw, WEIGHT_HEADER_BYTES + stride, WEIGHT_MAT_FLOATS)
+    _unpack_f32_i16(b.ae_enc, raw, WEIGHT_HEADER_BYTES + stride * 2, WEIGHT_MAT_FLOATS)
+    _unpack_f32_i16(b.ae_dec, raw, WEIGHT_HEADER_BYTES + stride * 3, WEIGHT_MAT_FLOATS)
+    return (UiBrain {
+        ..b,
+        step: Math.i64_to_f64(step_i),
+        ae_steps: Math.i64_to_f64(ae_i),
+    }, true)
+}
+
+// ==================== PURE UNIT TESTS ====================
+expect {
+    // 1) Self-healing grounding: learns dialog "Description" box, still picks it even after label renames to "Details"
+    let normal_screen = ui_types.UiScreen {
+        surface: "browser",
+        app: "Chrome",
+        title: "New Issue - Linear",
+        url: "https://linear.app/team/new",
+        nodes: [ui_types.UiNode {
+            id: "search",
+            role: "textbox",
+            label: "Search issues",
+            ancestor_path: "header > navbar",
+            siblings: "Inbox Settings",
+            region: "top-left",
+            enabled: true,
+            visible: true,
+            x: 40,
+            y: 20,
+            w: 200,
+            h: 32,
+        }, ui_types.UiNode {
+            id: "title",
+            role: "textbox",
+            label: "Issue title",
+            ancestor_path: "dialog > issue-form",
+            siblings: "Description Priority",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 320,
+            y: 180,
+            w: 500,
+            h: 40,
+        }, ui_types.UiNode {
+            id: "desc",
+            role: "textbox",
+            label: "Add description...",
+            ancestor_path: "dialog > issue-form > editor",
+            siblings: "Issue title Priority Create Issue",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 320,
+            y: 240,
+            w: 500,
+            h: 180,
+        }, ui_types.UiNode {
+            id: "create",
+            role: "button",
+            label: "Create Issue",
+            ancestor_path: "dialog > issue-form > footer",
+            siblings: "Cancel Draft",
+            region: "bot-right",
+            enabled: true,
+            visible: true,
+            x: 700,
+            y: 460,
+            w: 120,
+            h: 36,
+        }],
+    }
+    var b = brain_new()
+    for _i in 3 {
+        b = observe_step(b, normal_screen, "ticket description field", [], "desc")
+    }
+    // UI drifts: label changes from "Add description..." -> "Details..." and shifts coordinates!
+    let drifted_screen = ui_types.UiScreen {
+        ..normal_screen,
+        nodes: [normal_screen.nodes[0], normal_screen.nodes[1], ui_types.UiNode {
+            id: "desc",
+            role: "textbox",
+            label: "Details...",
+            ancestor_path: "dialog > issue-form > editor",
+            siblings: "Issue title Priority Create Issue",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 180,
+            y: 310,
+            w: 600,
+            h: 200,
+        }, normal_screen.nodes[3]],
+    }
+    let res = ground_step(b, drifted_screen, "ticket description field", [], 60, 10, 3)
+    res.decision == ui_types.MatchDecision.Proceed && len(res.top_nodes) >= 1 && res.top_nodes[0].node.id == "desc"
+}
+
+expect {
+    // 2) Masked Screen Autoencoder catches an unexpected 2FA / Session Expired modal before clicking!
+    let normal_screen = ui_types.UiScreen {
+        surface: "browser",
+        app: "Chrome",
+        title: "New Issue - Linear",
+        url: "https://linear.app/team/new",
+        nodes: [ui_types.UiNode {
+            id: "title",
+            role: "textbox",
+            label: "Issue title",
+            ancestor_path: "dialog > issue-form",
+            siblings: "Description",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 320,
+            y: 180,
+            w: 500,
+            h: 40,
+        }, ui_types.UiNode {
+            id: "desc",
+            role: "textbox",
+            label: "Add description",
+            ancestor_path: "dialog > issue-form > editor",
+            siblings: "Title Create",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 320,
+            y: 240,
+            w: 500,
+            h: 180,
+        }, ui_types.UiNode {
+            id: "create",
+            role: "button",
+            label: "Create Issue",
+            ancestor_path: "dialog > issue-form > footer",
+            siblings: "Cancel",
+            region: "bot-right",
+            enabled: true,
+            visible: true,
+            x: 700,
+            y: 460,
+            w: 120,
+            h: 36,
+        }],
+    }
+    var b = brain_new()
+    for _i in 4 {
+        b = observe_step(b, normal_screen, "click create issue", [], "create")
+    }
+    let normal_surp = screen_surprise_pct(b, normal_screen)
+    let popup_screen = ui_types.UiScreen {
+        surface: "browser",
+        app: "Chrome",
+        title: "Verify Identity - Two Factor Auth",
+        url: "https://auth.sso.corp/mfa",
+        nodes: [ui_types.UiNode {
+            id: "otp",
+            role: "textbox",
+            label: "6-digit authenticator code",
+            ancestor_path: "mfa-modal > form",
+            siblings: "Resend code",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 400,
+            y: 300,
+            w: 200,
+            h: 40,
+        }, ui_types.UiNode {
+            id: "verify",
+            role: "button",
+            label: "Verify SSO",
+            ancestor_path: "mfa-modal > footer",
+            siblings: "Cancel sign in",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 400,
+            y: 360,
+            w: 120,
+            h: 36,
+        }],
+    }
+    let res = ground_step(b, popup_screen, "click create issue", [], 55, 10, 2)
+    normal_surp < 35 && res.decision == ui_types.MatchDecision.SurprisingScreen && res.surprise_pct >= 55
+}
+
+expect {
+    // 3) Hard-negative online learning distinguishes dialog "Save" from navbar "Save" + 128 KiB weight roundtrip!
+    let scr = ui_types.UiScreen {
+        surface: "browser",
+        app: "Chrome",
+        title: "Ticket Editor",
+        url: "https://app.example/tickets",
+        nodes: [ui_types.UiNode {
+            id: "nav_save",
+            role: "button",
+            label: "Save",
+            ancestor_path: "navbar > toolbar",
+            siblings: "Export Print",
+            region: "top-right",
+            enabled: true,
+            visible: true,
+            x: 1000,
+            y: 20,
+            w: 70,
+            h: 30,
+        }, ui_types.UiNode {
+            id: "dlg_save",
+            role: "button",
+            label: "Save",
+            ancestor_path: "dialog > issue-footer",
+            siblings: "Cancel Discard",
+            region: "bot-right",
+            enabled: true,
+            visible: true,
+            x: 700,
+            y: 500,
+            w: 70,
+            h: 30,
+        }],
+    }
+    var b = brain_new()
+    for _i in 3 {
+        b = observe_step(b, scr, "save ticket", [], "dlg_save")
+    }
+    let packed = pack_weights(b)
+    let (b2, ok) = unpack_weights(brain_new(), packed)
+    let res = ground_step(b2, scr, "save ticket", [], 60, 5, 2)
+    ok && len(packed) == 131088 && res.decision == ui_types.MatchDecision.Proceed && res.top_nodes[0].node.id == "dlg_save"
+}

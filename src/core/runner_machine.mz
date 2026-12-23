@@ -1,0 +1,131 @@
+import core.ui_types
+import std.Map
+
+// Pure crash-proof workflow execution state machine with auto-generated `WorkflowRun.save` / `WorkflowRun.load` snapshots.
+// Pauses cleanly on high-surprise screens or ambiguous UI matches for human or VLM rescue, then resumes at the exact step!
+pub struct StepOutcome {
+    step_idx: i64,
+    step_name: str,
+    decision: str,
+    node_id: str,
+    node_label: str,
+    surprise_pct: i64,
+    note: str,
+}
+
+pub strict machine WorkflowRun {
+    context {
+        workflow_name: str,
+        total_steps: i64,
+        vars: Map<str, str>,
+        clipboard: str,
+        history: [StepOutcome],
+    }
+
+    initial state Idle
+    state Running(step_idx: i64)
+    state PausedForRescue(step_idx: i64, reason: str, surprise_pct: i64)
+    state Done
+    state Failed(err: str)
+
+    on Idle, Start(total: i64, init_vars: Map<str, str>) -> {
+        ctx.total_steps = total
+        ctx.vars = init_vars
+        if total <= 0 {
+            Done
+        } else {
+            Running(0)
+        }
+    }
+    on Running, StepOk(step_name: str, node_id: str, node_label: str, surprise_pct: i64, clip_out: Option<str>, note: str) -> {
+        match clip_out {
+            Option.Some(c) => {
+                ctx.clipboard = c
+            },
+            Option.None => {},
+        }
+        ctx.history = push(ctx.history, StepOutcome {
+            step_idx: step_idx,
+            step_name: step_name,
+            decision: "PROCEED",
+            node_id: node_id,
+            node_label: node_label,
+            surprise_pct: surprise_pct,
+            note: note,
+        })
+        let nxt = step_idx + 1
+        if nxt >= ctx.total_steps {
+            Done
+        } else {
+            Running(nxt)
+        }
+    }
+    on Running, PauseRescue(step_name: str, decision: str, reason: str, surprise_pct: i64) -> {
+        ctx.history = push(ctx.history, StepOutcome {
+            step_idx: step_idx,
+            step_name: step_name,
+            decision: decision,
+            node_id: "",
+            node_label: "",
+            surprise_pct: surprise_pct,
+            note: reason,
+        })
+        PausedForRescue(step_idx, reason, surprise_pct)
+    }
+    on PausedForRescue, ResumeAfterRescue(step_name: str, chosen_id: str, chosen_label: str) -> {
+        ctx.history = push(ctx.history, StepOutcome {
+            step_idx: step_idx,
+            step_name: step_name,
+            decision: "RESCUED",
+            node_id: chosen_id,
+            node_label: chosen_label,
+            surprise_pct: surprise_pct,
+            note: "rescued & learned online",
+        })
+        let nxt = step_idx + 1
+        if nxt >= ctx.total_steps {
+            Done
+        } else {
+            Running(nxt)
+        }
+    }
+    on Running | PausedForRescue, Abort(err: str) -> Failed(err)
+}
+
+pub fn make_run(workflow_name: str) -> WorkflowRun {
+    return WorkflowRun.new(WorkflowRunCtx {
+        workflow_name: workflow_name,
+        total_steps: 0,
+        vars: Map.new(),
+        clipboard: "",
+        history: [],
+    })
+}
+
+expect {
+    // Pause on surprising screen -> serialize snapshot -> reload -> resume -> Done!
+    let r0 = make_run("file-bug-ticket")
+    let r1 = match WorkflowRun.send(r0, WorkflowRunEvent.Start(2, Map.new())) {
+        Result.Ok(r) => r,
+        Result.Err(_) => r0,
+    }
+    let r2 = match WorkflowRun.send(r1, WorkflowRunEvent.StepOk("copy_log", "", "", 0, Option.Some("NullPointerException"), "copied")) {
+        Result.Ok(r) => r,
+        Result.Err(_) => r1,
+    }
+    let r3 = match WorkflowRun.send(r2, WorkflowRunEvent.PauseRescue("paste_desc", "SURPRISING_SCREEN", "2FA modal detected", 82)) {
+        Result.Ok(r) => r,
+        Result.Err(_) => r2,
+    }
+    let snap = WorkflowRun.save(r3)
+    match WorkflowRun.load(snap) {
+        Result.Ok(restored) => match WorkflowRun.send(restored, WorkflowRunEvent.ResumeAfterRescue("paste_desc", "desc", "Description")) {
+            Result.Ok(final_r) => match final_r.state {
+                WorkflowRunState.Done => final_r.ctx.clipboard == "NullPointerException" && len(final_r.ctx.history) == 3,
+                _ => false,
+            },
+            Result.Err(_) => false,
+        },
+        Result.Err(_) => false,
+    }
+}

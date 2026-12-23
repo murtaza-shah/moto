@@ -1,0 +1,195 @@
+import std.Str
+
+// 100% Pure UI, Accessibility/DOM, and hybrid workflow domain types for moto.
+pub struct UiNode {
+    id: str,
+    role: str,
+    label: str,
+    ancestor_path: str,
+    siblings: str,
+    region: str, // "top-left" | "top-center" | "top-right" | "mid-left" | "center" | "mid-right" | "bot-left" | "bot-center" | "bot-right" | "unknown"
+    enabled: bool,
+    visible: bool,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+pub struct UiScreen {
+    surface: str, // "browser" | "desktop" | "terminal"
+    app: str,
+    title: str,
+    url: str,
+    nodes: [UiNode],
+}
+
+pub enum StepKind {
+    StaticHotkey,
+    ClipboardRead,
+    ClipboardWrite,
+    FocusApp,
+    UiClick,
+    UiFill,
+    UiPress,
+}
+
+pub struct WorkflowStep {
+    name: str,
+    kind: StepKind,
+    intent: str,
+    value: str,
+    var_key: str,
+    surface: str,
+    max_surprise_pct: i64,
+    min_margin_pct: i64,
+}
+
+pub struct Workflow {
+    name: str,
+    description: str,
+    steps: [WorkflowStep],
+}
+
+pub enum MatchDecision {
+    Proceed,
+    Ambiguous,
+    SurprisingScreen,
+    NoMatch,
+}
+
+pub struct RankedUiNode {
+    node: UiNode,
+    score: f64,
+    confidence_pct: i64,
+    reason: str,
+}
+
+pub struct GroundResult {
+    decision: MatchDecision,
+    top_nodes: [RankedUiNode],
+    margin_pct: i64,
+    surprise_pct: i64,
+    reason: str,
+}
+
+pub fn decision_tag(d: MatchDecision) -> str {
+    return match d {
+        MatchDecision.Proceed => "PROCEED",
+        MatchDecision.Ambiguous => "AMBIGUOUS",
+        MatchDecision.SurprisingScreen => "SURPRISING_SCREEN",
+        MatchDecision.NoMatch => "NO_MATCH",
+    }
+}
+
+pub fn step_kind_tag(k: StepKind) -> str {
+    return match k {
+        StepKind.StaticHotkey => "static_hotkey",
+        StepKind.ClipboardRead => "clipboard_read",
+        StepKind.ClipboardWrite => "clipboard_write",
+        StepKind.FocusApp => "focus_app",
+        StepKind.UiClick => "ui_click",
+        StepKind.UiFill => "ui_fill",
+        StepKind.UiPress => "ui_press",
+    }
+}
+
+pub fn is_static_step(k: StepKind) -> bool {
+    return match k {
+        StepKind.StaticHotkey|StepKind.ClipboardRead|StepKind.ClipboardWrite|StepKind.FocusApp => true,
+        _ => false,
+    }
+}
+
+// Compute coarse 3x3 screen zone bucket from bounding box center (resilient to window resizes!).
+pub fn region_from_box(x: i64, y: i64, w: i64, h: i64, vp_w: i64, vp_h: i64) -> str {
+    if vp_w <= 0 || vp_h <= 0 {
+        return "unknown"
+    }
+    let cx = x + w / 2
+    let cy = y + h / 2
+    let row_s = if cy * 3 < vp_h {
+        "top"
+    } else if cy * 3 < vp_h * 2 {
+        "mid"
+    } else {
+        "bot"
+    }
+    let col_s = if cx * 3 < vp_w {
+        "left"
+    } else if cx * 3 < vp_w * 2 {
+        "center"
+    } else {
+        "right"
+    }
+    if row_s == "mid" && col_s == "center" {
+        return "center"
+    }
+    return "${row_s}-${col_s}"
+}
+
+fn _is_generic_container(role_low: str) -> bool {
+    return role_low == "generic" || role_low == "none" || role_low == "presentation" || role_low == "group" || role_low == "region" || role_low == "div" || role_low == "span"
+}
+
+// Stage-1 deterministic pruning: discard invisible/disabled/empty container noise so the SIMD NCM scans only ~50-300 live targets.
+pub fn filter_actionable_nodes(nodes: [UiNode]) -> [UiNode] {
+    var out: [UiNode] = []
+    for n in nodes {
+        if !n.visible || !n.enabled {
+            continue
+        }
+        let r = Str.lower(Str.trim(n.role))
+        let lbl = Str.trim(n.label)
+        if _is_generic_container(r) && lbl == "" {
+            continue
+        }
+        out = push(out, n)
+    }
+    return out
+}
+
+expect {
+    let nodes = [UiNode {
+        id: "1",
+        role: "generic",
+        label: "",
+        ancestor_path: "div",
+        siblings: "",
+        region: "center",
+        enabled: true,
+        visible: true,
+        x: 0,
+        y: 0,
+        w: 100,
+        h: 100,
+    }, UiNode {
+        id: "2",
+        role: "button",
+        label: "Submit",
+        ancestor_path: "dialog > form",
+        siblings: "Cancel",
+        region: "bot-right",
+        enabled: false,
+        visible: true,
+        x: 10,
+        y: 10,
+        w: 80,
+        h: 30,
+    }, UiNode {
+        id: "3",
+        role: "button",
+        label: "Create Issue",
+        ancestor_path: "dialog > footer",
+        siblings: "Cancel",
+        region: "bot-right",
+        enabled: true,
+        visible: true,
+        x: 10,
+        y: 10,
+        w: 80,
+        h: 30,
+    }]
+    let kept = filter_actionable_nodes(nodes)
+    len(kept) == 1 && kept[0].id == "3" && region_from_box(900, 700, 100, 40, 1200, 900) == "bot-right"
+}

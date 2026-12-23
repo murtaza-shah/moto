@@ -1,0 +1,7 @@
+.maza/
+.moto/
+moto
+*.o
+*.db
+*.db-wal
+*.db-shm

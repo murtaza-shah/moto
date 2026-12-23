@@ -1,0 +1,386 @@
+import core.ui_types
+import std.Conv
+import std.Os
+import std.Str
+import std.Test
+
+// Cross-platform OS hands for Tier-0 static automation + native Accessibility snapshots:
+// - macOS: pbcopy/pbpaste, osascript (app focus, CGEvent/System Events hotkeys & AXUIElement tree)
+// - Linux: wl-copy/wl-paste or xclip/xsel (clipboard), xdotool/wmctrl/ydotool (app focus & hotkeys)
+pub struct ParsedChord {
+    mods: [str], // normalized: "cmd" | "ctrl" | "alt" | "shift"
+    key: str, // normalized lowercase key name (e.g. "c", "v", "enter", "tab", "p")
+}
+
+// Pure chord parser for strings like "cmd+shift+p", "ctrl+c", "alt+tab", "Enter".
+pub fn parse_chord(raw: str) -> Result<ParsedChord, str> {
+    let clean = Str.trim(raw)
+    if clean == "" {
+        return Result.Err("empty hotkey chord")
+    }
+    let parts = Str.split(clean, "+")
+    var mods: [str] = []
+    var key = ""
+    for p in parts {
+        let tok = Str.lower(Str.trim(p))
+        if tok == "" {
+            continue
+        }
+        if tok == "cmd" || tok == "command" || tok == "meta" || tok == "super" {
+            mods = push(mods, "cmd")
+        } else if tok == "ctrl" || tok == "control" {
+            mods = push(mods, "ctrl")
+        } else if tok == "alt" || tok == "opt" || tok == "option" {
+            mods = push(mods, "alt")
+        } else if tok == "shift" {
+            mods = push(mods, "shift")
+        } else {
+            key = tok
+        }
+    }
+    if key == "" {
+        return Result.Err("hotkey chord '${raw}' is missing a main key")
+    }
+    return Result.Ok(ParsedChord {
+        mods: mods,
+        key: key,
+    })
+}
+
+fn _has_bin!(name: str) -> bool {
+    return match Os.which!(name) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+fn _escape_applescript(s: str) -> str {
+    let s1 = Str.replace(s, "\\", "\\\\")
+    return Str.replace(s1, "\"", "\\\"")
+}
+
+// Convert a parsed chord to AppleScript `System Events` keystroke/key code statement.
+pub fn chord_to_applescript(ch: ParsedChord) -> str {
+    var mod_list: [str] = []
+    for m in ch.mods {
+        if m == "cmd" {
+            mod_list = push(mod_list, "command down")
+        } else if m == "ctrl" {
+            mod_list = push(mod_list, "control down")
+        } else if m == "alt" {
+            mod_list = push(mod_list, "option down")
+        } else if m == "shift" {
+            mod_list = push(mod_list, "shift down")
+        }
+    }
+    let using_clause = if len(mod_list) > 0 {
+        " using {${Str.join(mod_list, ", ")}}"
+    } else {
+        ""
+    }
+    if ch.key == "enter" || ch.key == "return" {
+        return "tell application \"System Events\" to key code 36${using_clause}"
+    }
+    if ch.key == "tab" {
+        return "tell application \"System Events\" to key code 48${using_clause}"
+    }
+    if ch.key == "esc" || ch.key == "escape" {
+        return "tell application \"System Events\" to key code 53${using_clause}"
+    }
+    if ch.key == "backspace" || ch.key == "delete" {
+        return "tell application \"System Events\" to key code 51${using_clause}"
+    }
+    if ch.key == "space" {
+        return "tell application \"System Events\" to key code 49${using_clause}"
+    }
+    return "tell application \"System Events\" to keystroke \"${_escape_applescript(ch.key)}\"${using_clause}"
+}
+
+// Convert a parsed chord to an xdotool key expression (e.g. "ctrl+shift+p", "Return").
+pub fn chord_to_xdotool(ch: ParsedChord) -> str {
+    var parts: [str] = []
+    for m in ch.mods {
+        if m == "cmd" {
+            parts = push(parts, "super")
+        } else {
+            parts = push(parts, m)
+        }
+    }
+    let k = if ch.key == "enter" || ch.key == "return" {
+        "Return"
+    } else if ch.key == "tab" {
+        "Tab"
+    } else if ch.key == "esc" || ch.key == "escape" {
+        "Escape"
+    } else if ch.key == "backspace" {
+        "BackSpace"
+    } else if ch.key == "space" {
+        "space"
+    } else {
+        ch.key
+    }
+    parts = push(parts, k)
+    return Str.join(parts, "+")
+}
+
+pub fn clipboard_read!() -> Result<str, str> {
+    let os_name = Os.os()
+    if os_name == "macos" || os_name == "darwin" {
+        let out = Os.exec!("pbpaste", [])?
+        if out.status != 0 {
+            return Result.Err("pbpaste failed: ${Str.trim(out.stderr)}")
+        }
+        return Result.Ok(out.stdout)
+    }
+    if _has_bin!("wl-paste") {
+        let out = Os.exec!("wl-paste", ["--no-newline"])?
+        if out.status == 0 {
+            return Result.Ok(out.stdout)
+        }
+    }
+    if _has_bin!("xclip") {
+        let out = Os.exec!("xclip", ["-selection", "clipboard", "-o"])?
+        if out.status == 0 {
+            return Result.Ok(out.stdout)
+        }
+        return Result.Err("xclip failed (is DISPLAY set?): ${Str.trim(out.stderr)}")
+    }
+    if _has_bin!("xsel") {
+        let out = Os.exec!("xsel", ["--clipboard", "--output"])?
+        if out.status == 0 {
+            return Result.Ok(out.stdout)
+        }
+        return Result.Err("xsel failed: ${Str.trim(out.stderr)}")
+    }
+    return Result.Err("no clipboard backend found (install xclip, xsel, or wl-clipboard)")
+}
+
+pub fn clipboard_write!(text: str) -> Result<bool, str> {
+    let os_name = Os.os()
+    if os_name == "macos" || os_name == "darwin" {
+        let out = Os.exec_with!(Os.cmd("pbcopy", []) |> Os.with_stdin(text))?
+        if out.status != 0 {
+            return Result.Err("pbcopy failed: ${Str.trim(out.stderr)}")
+        }
+        return Result.Ok(true)
+    }
+    if _has_bin!("wl-copy") {
+        let out = Os.exec_with!(Os.cmd("wl-copy", []) |> Os.with_stdin(text))?
+        if out.status == 0 {
+            return Result.Ok(true)
+        }
+    }
+    if _has_bin!("xclip") {
+        let out = Os.exec_with!(Os.cmd("xclip", ["-selection", "clipboard"]) |> Os.with_stdin(text))?
+        if out.status == 0 {
+            return Result.Ok(true)
+        }
+        return Result.Err("xclip failed (is DISPLAY set?): ${Str.trim(out.stderr)}")
+    }
+    if _has_bin!("xsel") {
+        let out = Os.exec_with!(Os.cmd("xsel", ["--clipboard", "--input"]) |> Os.with_stdin(text))?
+        if out.status == 0 {
+            return Result.Ok(true)
+        }
+        return Result.Err("xsel failed: ${Str.trim(out.stderr)}")
+    }
+    return Result.Err("no clipboard backend found (install xclip, xsel, or wl-clipboard)")
+}
+
+pub fn focus_app!(app_name: str) -> Result<bool, str> {
+    let target = Str.trim(app_name)
+    if target == "" {
+        return Result.Err("focus_app requires a non-empty app name")
+    }
+    let os_name = Os.os()
+    if os_name == "macos" || os_name == "darwin" {
+        let script = "tell application \"${_escape_applescript(target)}\" to activate"
+        let out = Os.exec!("osascript", ["-e", script])?
+        if out.status != 0 {
+            return Result.Err("osascript focus '${target}' failed: ${Str.trim(out.stderr)}")
+        }
+        return Result.Ok(true)
+    }
+    if _has_bin!("wmctrl") {
+        let out = Os.exec!("wmctrl", ["-a", target])?
+        if out.status == 0 {
+            return Result.Ok(true)
+        }
+    }
+    if _has_bin!("xdotool") {
+        let out = Os.exec!("xdotool", ["search", "--name", target, "windowactivate"])?
+        if out.status == 0 {
+            return Result.Ok(true)
+        }
+        return Result.Err("xdotool focus '${target}' failed: ${Str.trim(out.stderr)}")
+    }
+    return Result.Err("no desktop focus backend found on ${os_name} (install wmctrl or xdotool on Linux, or run on macOS)")
+}
+
+pub fn send_hotkey!(chord_raw: str) -> Result<bool, str> {
+    let ch = parse_chord(chord_raw)?
+    let os_name = Os.os()
+    if os_name == "macos" || os_name == "darwin" {
+        let script = chord_to_applescript(ch)
+        let out = Os.exec!("osascript", ["-e", script])?
+        if out.status != 0 {
+            return Result.Err("osascript hotkey '${chord_raw}' failed: ${Str.trim(out.stderr)}")
+        }
+        return Result.Ok(true)
+    }
+    if _has_bin!("xdotool") {
+        let expr = chord_to_xdotool(ch)
+        let out = Os.exec!("xdotool", ["key", "--clearmodifiers", expr])?
+        if out.status == 0 {
+            return Result.Ok(true)
+        }
+        return Result.Err("xdotool hotkey '${chord_raw}' failed: ${Str.trim(out.stderr)}")
+    }
+    return Result.Err("no hotkey injection backend found on ${os_name} (install xdotool on Linux, or run on macOS)")
+}
+
+// Capture active desktop UI nodes via OS Accessibility Tree (macOS System Events AXUIElement / Linux wmctrl).
+pub fn capture_desktop_screen!() -> Result<ui_types.UiScreen, str> {
+    let os_name = Os.os()
+    if os_name == "macos" || os_name == "darwin" {
+        let script = Str.join(["tell application \"System Events\"", "  set frontApp to first application process whose frontmost is true", "  set appName to name of frontApp", "  set outLines to {}", "  try", "    set w to first window of frontApp", "    set elems to entire contents of w", "    repeat with e in elems", "      try", "        set r to role of e", "        if r is in {\"AXButton\", \"AXTextField\", \"AXTextArea\", \"AXPopUpButton\", \"AXCheckBox\", \"AXMenuItem\"} then", "          set t to \"\"", "          try", "            set t to (name of e as text)", "          end try", "          set p to position of e", "          set s to size of e", "          set end of outLines to (r & \"|\" & t & \"|\" & (item 1 of p) & \"|\" & (item 2 of p) & \"|\" & (item 1 of s) & \"|\" & (item 2 of s))", "        end if", "      end try", "    end repeat", "  end try", "  return appName & linefeed & (outLines as text)", "end tell"], "\n")
+        let out = Os.exec!("osascript", ["-e", script])?
+        if out.status != 0 {
+            return Result.Err("macOS AXUIElement snapshot failed (grant Accessibility permission): ${Str.trim(out.stderr)}")
+        }
+        let lines = Str.lines(out.stdout)
+        let app_name = if len(lines) > 0 {
+            Str.trim(lines[0])
+        } else {
+            "macOS"
+        }
+        var nodes: [ui_types.UiNode] = []
+        var idx = 1
+        while idx < len(lines) {
+            let parts = Str.split(lines[idx], "|")
+            if len(parts) >= 6 {
+                let x = match Conv.parse_i64(Str.trim(parts[2])) {
+                    Result.Ok(v) => v,
+                    Result.Err(_) => 0,
+                }
+                let y = match Conv.parse_i64(Str.trim(parts[3])) {
+                    Result.Ok(v) => v,
+                    Result.Err(_) => 0,
+                }
+                let w = match Conv.parse_i64(Str.trim(parts[4])) {
+                    Result.Ok(v) => v,
+                    Result.Err(_) => 1,
+                }
+                let h = match Conv.parse_i64(Str.trim(parts[5])) {
+                    Result.Ok(v) => v,
+                    Result.Err(_) => 1,
+                }
+                nodes = push(nodes, ui_types.UiNode {
+                    id: "ax-${idx}",
+                    role: Str.lower(Str.replace(parts[0], "AX", "")),
+                    label: Str.trim(parts[1]),
+                    ancestor_path: app_name,
+                    siblings: "",
+                    region: ui_types.region_from_box(x, y, w, h, 1440, 900),
+                    enabled: true,
+                    visible: true,
+                    x: x,
+                    y: y,
+                    w: w,
+                    h: h,
+                })
+            }
+            idx += 1
+        }
+        return Result.Ok(ui_types.UiScreen {
+            surface: "desktop",
+            app: app_name,
+            title: app_name,
+            url: "",
+            nodes: nodes,
+        })
+    }
+    if _has_bin!("wmctrl") {
+        let out = Os.exec!("wmctrl", ["-lG"])?
+        if out.status == 0 {
+            var nodes: [ui_types.UiNode] = []
+            var idx = 0
+            for ln in Str.lines(out.stdout) {
+                let t = Str.trim(ln)
+                if t == "" {
+                    continue
+                }
+                idx += 1
+                nodes = push(nodes, ui_types.UiNode {
+                    id: "win-${idx}",
+                    role: "window",
+                    label: t,
+                    ancestor_path: "desktop",
+                    siblings: "",
+                    region: "center",
+                    enabled: true,
+                    visible: true,
+                    x: 0,
+                    y: 0,
+                    w: 100,
+                    h: 100,
+                })
+            }
+            return Result.Ok(ui_types.UiScreen {
+                surface: "desktop",
+                app: "X11",
+                title: "Desktop Windows",
+                url: "",
+                nodes: nodes,
+            })
+        }
+    }
+    return Result.Err("desktop accessibility capture unavailable on ${os_name} (run on macOS with Accessibility permission, or install wmctrl/xdotool on Linux X11)")
+}
+
+pub fn capabilities_summary!() -> str {
+    let os_name = Os.os()
+    let clip = if os_name == "macos" || os_name == "darwin" {
+        "pbcopy/pbpaste"
+    } else if _has_bin!("wl-paste") {
+        "wl-clipboard"
+    } else if _has_bin!("xclip") {
+        "xclip"
+    } else if _has_bin!("xsel") {
+        "xsel"
+    } else {
+        "none"
+    }
+    let input = if os_name == "macos" || os_name == "darwin" {
+        "osascript (System Events)"
+    } else if _has_bin!("xdotool") {
+        "xdotool"
+    } else {
+        "none (install xdotool on Linux X11)"
+    }
+    let focus = if os_name == "macos" || os_name == "darwin" {
+        "osascript"
+    } else if _has_bin!("wmctrl") {
+        "wmctrl"
+    } else if _has_bin!("xdotool") {
+        "xdotool"
+    } else {
+        "none (install wmctrl or xdotool on Linux X11)"
+    }
+    return "os=${os_name} | clipboard=${clip} | focus=${focus} | hotkeys=${input}"
+}
+
+expect {
+    // Chord parsing & OS translation
+    match parse_chord("cmd+shift+p") {
+        Result.Ok(ch) => len(ch.mods) == 2 && ch.key == "p" && Str.contains(chord_to_applescript(ch), "command down, shift down") && chord_to_xdotool(ch) == "super+shift+p",
+        Result.Err(_) => false,
+    }
+}
+
+expect {
+    match parse_chord("ctrl+Enter") {
+        Result.Ok(ch) => Str.contains(chord_to_applescript(ch), "key code 36") && chord_to_xdotool(ch) == "ctrl+Return",
+        Result.Err(_) => false,
+    }
+}

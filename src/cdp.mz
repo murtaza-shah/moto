@@ -1,0 +1,362 @@
+import core.ui_types
+import std.Http
+import std.Json
+import std.Net
+import std.Str
+import std.Test
+
+// Pure Maza Chrome DevTools Protocol (CDP) browser hands over std.Net native WebSockets!
+// Launch Chrome/Chromium with: --remote-debugging-port=9222
+pub const DEFAULT_CDP_HTTP: str = "http://127.0.0.1:9222"
+
+pub struct CdpTarget {
+    id: str,
+    target_type: str,
+    title: str,
+    url: str,
+    ws_url: str,
+}
+
+pub struct CdpSession {
+    ws: Net.WebSocket,
+    next_id: Cell<i64>,
+    ws_url: str,
+}
+
+pub fn discover_targets!(cdp_http_url: str) -> Result<[CdpTarget], str> {
+    let base = if Str.trim(cdp_http_url) == "" {
+        DEFAULT_CDP_HTTP
+    } else if Str.ends_with(cdp_http_url, "/") {
+        Str.substr(cdp_http_url, 0, len(cdp_http_url) - 1)
+    } else {
+        cdp_http_url
+    }
+    let res = Http.get_res!("${base}/json/list")?
+    if res.status < 200 || res.status >= 300 {
+        return Result.Err("CDP /json/list returned HTTP ${res.status}")
+    }
+    let arr = Json.parse(res.body)?
+    if Json.kind(arr) != "array" {
+        return Result.Err("CDP /json/list did not return a JSON array")
+    }
+    var out: [CdpTarget] = []
+    let n = Json.len(arr)
+    for i in n {
+        let item = Json.index(arr, i)
+        let ws = Json.str_or(item, "webSocketDebuggerUrl", "")
+        if ws != "" {
+            out = push(out, CdpTarget {
+                id: Json.str_or(item, "id", ""),
+                target_type: Json.str_or(item, "type", ""),
+                title: Json.str_or(item, "title", ""),
+                url: Json.str_or(item, "url", ""),
+                ws_url: ws,
+            })
+        }
+    }
+    return Result.Ok(out)
+}
+
+pub fn connect!(ws_url: str) -> Result<CdpSession, str> {
+    let ws = Net.ws_connect!(ws_url)?
+    return Result.Ok(CdpSession {
+        ws: ws,
+        next_id: cell_new!(1),
+        ws_url: ws_url,
+    })
+}
+
+pub fn connect_default!(cdp_http_url: str) -> Result<CdpSession, str> {
+    if Str.starts_with(cdp_http_url, "ws://") || Str.starts_with(cdp_http_url, "wss://") {
+        return connect!(cdp_http_url)
+    }
+    let targets = discover_targets!(cdp_http_url)?
+    for t in targets {
+        if t.target_type == "page" && t.ws_url != "" {
+            return connect!(t.ws_url)
+        }
+    }
+    if len(targets) > 0 {
+        return connect!(targets[0].ws_url)
+    }
+    return Result.Err("no debuggable Chrome/Chromium page targets found at ${cdp_http_url} (launch Chrome with --remote-debugging-port=9222)")
+}
+
+pub fn close!(sess: CdpSession) -> void {
+    Net.ws_close!(sess.ws)
+}
+
+// Send one CDP JSON-RPC command and wait for the matching response id (ignoring async CDP events).
+pub fn call!(sess: CdpSession, method: str, params_json: str) -> Result<Json.Value, str> {
+    let req_id = cell_get!(sess.next_id)
+    cell_set!(sess.next_id, req_id + 1)
+    let eff_params = if Str.trim(params_json) == "" {
+        "{}"
+    } else {
+        params_json
+    }
+    let frame = Json.object([Json.entry("id", Json.encode_i64(req_id)), Json.entry("method", Json.encode_str(method)), Json.entry("params", eff_params)])
+    let _ = Net.ws_send_text!(sess.ws, frame)?
+    var guard = 0
+    while guard < 512 {
+        guard += 1
+        match Net.ws_recv!(sess.ws)? {
+            Option.None => return Result.Err("CDP WebSocket closed while waiting for ${method}"),
+            Option.Some(msg) => {
+                let raw = match msg {
+                    Net.WsMessage.Text(t) => t,
+                    Net.WsMessage.Binary(b) => b,
+                }
+                let parsed = match Json.parse(raw) {
+                    Result.Ok(v) => v,
+                    Result.Err(_) => continue,
+                }
+                if !Json.has(parsed, "id") {
+                    continue
+                }
+                let rid = Json.i64_or(parsed, "id", -1)
+                if rid != req_id {
+                    continue
+                }
+                if Json.has(parsed, "error") {
+                    let err_obj = Json.get(parsed, "error")
+                    let emsg = Json.str_or(err_obj, "message", "unknown CDP error")
+                    return Result.Err("CDP ${method} error: ${emsg}")
+                }
+                if Json.has(parsed, "result") {
+                    return Result.Ok(Json.get(parsed, "result"))
+                }
+                return Result.Ok(parsed)
+            },
+        }
+    }
+    return Result.Err("CDP ${method} timed out waiting for reply")
+}
+
+// Compact JS Accessibility/DOM walker returning a serialized UiScreen JSON in a single CDP round-trip!
+fn _snapshot_js() -> str {
+    return Str.join(["(() => {", "  const sel = 'button,a[href],input,textarea,select,[role=button],[role=link],[role=textbox],[role=combobox],[role=menuitem],[role=tab],[role=checkbox],[role=switch],[role=option],[contenteditable=true]';", "  const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;", "  const zone = (r) => {", "    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;", "    const ry = cy * 3 < vh ? 'top' : (cy * 3 < vh * 2 ? 'mid' : 'bot');", "    const rx = cx * 3 < vw ? 'left' : (cx * 3 < vw * 2 ? 'center' : 'right');", "    return (ry === 'mid' && rx === 'center') ? 'center' : (ry + '-' + rx);", "  };", "  const labelOf = (el) => {", "    const a = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '';", "    if (a.trim()) return a.trim().slice(0, 96);", "    if (el.id) { const lb = document.querySelector('label[for=' + JSON.stringify(el.id) + ']'); if (lb && lb.innerText) return lb.innerText.trim().slice(0, 96); }", "    const txt = (el.innerText || el.value || el.name || '').replace(/\\s+/g, ' ').trim();", "    return txt.slice(0, 96);", "  };", "  const roleOf = (el) => {", "    const r = el.getAttribute('role');", "    if (r) return r.toLowerCase();", "    const t = el.tagName.toLowerCase();", "    if (t === 'a') return 'link';", "    if (t === 'textarea' || (t === 'input' && !['button','submit','checkbox','radio'].includes((el.type||'').toLowerCase()))) return 'textbox';", "    if (t === 'input' && (el.type||'').toLowerCase() === 'checkbox') return 'checkbox';", "    if (t === 'select') return 'combobox';", "    return 'button';", "  };", "  const ancOf = (el) => {", "    const parts = [];", "    let p = el.parentElement;", "    while (p && parts.length < 4) {", "      const role = p.getAttribute('role') || p.tagName.toLowerCase();", "      const dt = p.getAttribute('data-testid') || p.id || '';", "      if (['dialog','form','nav','header','footer','main','aside','section','menu'].includes(role) || dt) {", "        parts.unshift(dt ? (role + '#' + dt) : role);", "      }", "      p = p.parentElement;", "    }", "    return parts.join(' > ') || 'document';", "  };", "  const els = Array.from(document.querySelectorAll(sel));", "  const vis = [];", "  for (let i = 0; i < els.length && vis.length < 400; i++) {", "    const el = els[i];", "    const st = getComputedStyle(el);", "    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) continue;", "    const r = el.getBoundingClientRect();", "    if (r.width < 2 || r.height < 2 || r.bottom < 0 || r.top > vh) continue;", "    vis.push({ el, r, lbl: labelOf(el) });", "  }", "  const nodes = vis.map((it, idx) => {", "    const el = it.el;", "    const id = el.getAttribute('data-testid') || el.id || ('moto-' + idx);", "    const sibs = [];", "    for (let j = Math.max(0, idx - 2); j <= Math.min(vis.length - 1, idx + 2); j++) {", "      if (j !== idx && vis[j].lbl) sibs.push(vis[j].lbl);", "    }", "    return { id, role: roleOf(el), label: it.lbl, ancestor_path: ancOf(el), siblings: sibs.join(' '), region: zone(it.r), enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true', visible: true, x: Math.round(it.r.left), y: Math.round(it.r.top), w: Math.round(it.r.width), h: Math.round(it.r.height) };", "  });", "  return JSON.stringify({ surface: 'browser', app: 'Chrome', title: document.title || '', url: location.href || '', nodes });", "})()"], "\n")
+}
+
+// Capture a live UiScreen snapshot from the active browser tab over CDP!
+pub fn capture_screen!(sess: CdpSession) -> Result<ui_types.UiScreen, str> {
+    let params = Json.object([Json.entry("expression", Json.encode_str(_snapshot_js())), Json.entry("returnByValue", Json.encode_bool(true))])
+    let res = call!(sess, "Runtime.evaluate", params)?
+    let r_obj = Json.get(res, "result")
+    let raw_json = Json.str_or(r_obj, "value", "")
+    if raw_json == "" {
+        return Result.Err("CDP capture_screen returned empty value")
+    }
+    return from_json<ui_types.UiScreen>(raw_json)
+}
+
+// Click the exact center of a grounded live UiNode via CDP Input.dispatchMouseEvent!
+pub fn click_node!(sess: CdpSession, node: ui_types.UiNode) -> Result<bool, str> {
+    let cx = node.x + node.w / 2
+    let cy = node.y + node.h / 2
+    let move_p = Json.object([Json.entry("type", Json.encode_str("mouseMoved")), Json.entry("x", Json.encode_i64(cx)), Json.entry("y", Json.encode_i64(cy))])
+    let _ = call!(sess, "Input.dispatchMouseEvent", move_p)?
+    let down_p = Json.object([Json.entry("type", Json.encode_str("mousePressed")), Json.entry("x", Json.encode_i64(cx)), Json.entry("y", Json.encode_i64(cy)), Json.entry("button", Json.encode_str("left")), Json.entry("clickCount", Json.encode_i64(1))])
+    let _ = call!(sess, "Input.dispatchMouseEvent", down_p)?
+    let up_p = Json.object([Json.entry("type", Json.encode_str("mouseReleased")), Json.entry("x", Json.encode_i64(cx)), Json.entry("y", Json.encode_i64(cy)), Json.entry("button", Json.encode_str("left")), Json.entry("clickCount", Json.encode_i64(1))])
+    let _ = call!(sess, "Input.dispatchMouseEvent", up_p)?
+    return Result.Ok(true)
+}
+
+// Click to focus a grounded textbox/input, then insert text cleanly via CDP Input.insertText!
+pub fn fill_node!(sess: CdpSession, node: ui_types.UiNode, text: str) -> Result<bool, str> {
+    let _ = click_node!(sess, node)?
+    let ins_p = Json.object([Json.entry("text", Json.encode_str(text))])
+    let _ = call!(sess, "Input.insertText", ins_p)?
+    return Result.Ok(true)
+}
+
+fn _key_vk_code(k: str) -> (str, str, i64) {
+    let lo = Str.lower(Str.trim(k))
+    if lo == "enter" || lo == "return" {
+        return ("Enter", "Enter", 13)
+    }
+    if lo == "tab" {
+        return ("Tab", "Tab", 9)
+    }
+    if lo == "esc" || lo == "escape" {
+        return ("Escape", "Escape", 27)
+    }
+    if lo == "backspace" {
+        return ("Backspace", "Backspace", 8)
+    }
+    if lo == "space" {
+        return (" ", "Space", 32)
+    }
+    return (k, k, 0)
+}
+
+pub fn press_key!(sess: CdpSession, key: str) -> Result<bool, str> {
+    let (kname, code, vk) = _key_vk_code(key)
+    let down_p = Json.object([Json.entry("type", Json.encode_str("keyDown")), Json.entry("key", Json.encode_str(kname)), Json.entry("code", Json.encode_str(code)), Json.entry("windowsVirtualKeyCode", Json.encode_i64(vk))])
+    let _ = call!(sess, "Input.dispatchKeyEvent", down_p)?
+    let up_p = Json.object([Json.entry("type", Json.encode_str("keyUp")), Json.entry("key", Json.encode_str(kname)), Json.entry("code", Json.encode_str(code)), Json.entry("windowsVirtualKeyCode", Json.encode_i64(vk))])
+    let _ = call!(sess, "Input.dispatchKeyEvent", up_p)?
+    return Result.Ok(true)
+}
+
+pub fn navigate!(sess: CdpSession, url: str) -> Result<bool, str> {
+    let params = Json.object([Json.entry("url", Json.encode_str(url))])
+    let _ = call!(sess, "Page.navigate", params)?
+    return Result.Ok(true)
+}
+
+// Interactive browser recorder: captures the pre-click UiScreen and waits for the user's next real click in Chrome!
+// Returns (pre_click_screen, clicked_node_id, clicked_label).
+pub fn wait_for_user_click!(sess: CdpSession) -> Result<(ui_types.UiScreen, str, str), str> {
+    let screen = capture_screen!(sess)?
+    let wait_js = Str.join(["new Promise((resolve) => {", "  const onClick = (ev) => {", "    const el = ev.target && ev.target.closest ? (ev.target.closest('button,a[href],input,textarea,select,[role=button],[role=link],[role=textbox],[role=combobox],[contenteditable=true]') || ev.target) : ev.target;", "    const id = (el && el.getAttribute && (el.getAttribute('data-testid') || el.id)) || '';", "    const lbl = (el && ((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('placeholder'))) || el.innerText || el.value || '')).toString().trim().slice(0, 96);", "    const r = el && el.getBoundingClientRect ? el.getBoundingClientRect() : { left: ev.clientX, top: ev.clientY, width: 1, height: 1 };", "    window.removeEventListener('click', onClick, true);", "    resolve(JSON.stringify({ id, label: lbl, cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) }));", "  };", "  window.addEventListener('click', onClick, true);", "})"], "\n")
+    let params = Json.object([Json.entry("expression", Json.encode_str(wait_js)), Json.entry("awaitPromise", Json.encode_bool(true)), Json.entry("returnByValue", Json.encode_bool(true))])
+    let res = call!(sess, "Runtime.evaluate", params)?
+    let raw = Json.str_or(Json.get(res, "result"), "value", "")
+    let click_info = Json.parse(raw)?
+    let raw_id = Json.str_or(click_info, "id", "")
+    let raw_lbl = Json.str_or(click_info, "label", "")
+    let cx = Json.i64_or(click_info, "cx", -1)
+    let cy = Json.i64_or(click_info, "cy", -1)
+    // Match clicked element back to its exact pre-click UiNode (by explicit id or bounding box hit)!
+    for n in screen.nodes {
+        if raw_id != "" && n.id == raw_id {
+            return Result.Ok((screen, n.id, n.label))
+        }
+    }
+    for n in screen.nodes {
+        if cx >= n.x && cx <= n.x + n.w && cy >= n.y && cy <= n.y + n.h {
+            return Result.Ok((screen, n.id, n.label))
+        }
+    }
+    return Result.Ok((screen, raw_id, raw_lbl))
+}
+
+// ==================== END-TO-END LOOPBACK WEBSOCKET CDP TEST ====================
+fn test_cdp_ws_roundtrip_and_actions!() {
+    let listener = match Net.listen!("127.0.0.1", 0) {
+        Result.Ok(l) => l,
+        Result.Err(e) => {
+            Test.fail!("listen: ${e}")
+            return
+        },
+    }
+    defer Net.listener_close!(listener)
+    let port = Net.listener_port(listener)
+    let fake_screen = ui_types.UiScreen {
+        surface: "browser",
+        app: "Chrome",
+        title: "Mock Issue Tracker",
+        url: "http://127.0.0.1/new",
+        nodes: [ui_types.UiNode {
+            id: "desc",
+            role: "textbox",
+            label: "Description",
+            ancestor_path: "dialog > form",
+            siblings: "Title Submit",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 100,
+            y: 200,
+            w: 300,
+            h: 80,
+        }, ui_types.UiNode {
+            id: "submit",
+            role: "button",
+            label: "Create Issue",
+            ancestor_path: "dialog > footer",
+            siblings: "Cancel",
+            region: "bot-right",
+            enabled: true,
+            visible: true,
+            x: 350,
+            y: 320,
+            w: 100,
+            h: 36,
+        }],
+    }
+    let fake_screen_json = to_json(fake_screen)
+    let srv_task = spawn || {
+        var seen_methods: [str] = []
+        match Net.accept!(listener) {
+            Result.Ok(stream) => match Net.ws_accept!(stream) {
+                Result.Ok(ws) => {
+                    // Send an unsolicited async CDP event first to verify client ignores non-id events!
+                    let _ = Net.ws_send_text!(ws, "{\"method\":\"Page.loadEventFired\",\"params\":{\"timestamp\":123}}")
+                    var loop_i = 0
+                    while loop_i < 12 {
+                        loop_i += 1
+                        let rec_res = Net.ws_recv!(ws)
+                        match rec_res {
+                            Result.Ok(opt_msg) => match opt_msg {
+                                Option.Some(msg) => {
+                                    let txt = match msg {
+                                        Net.WsMessage.Text(t) => t,
+                                        Net.WsMessage.Binary(b) => b,
+                                    }
+                                    match Json.parse(txt) {
+                                        Result.Ok(req) => {
+                                            let id = Json.i64_or(req, "id", 0)
+                                            let meth = Json.str_or(req, "method", "")
+                                            seen_methods = push(seen_methods, meth)
+                                            let reply = if meth == "Runtime.evaluate" {
+                                                Json.object([Json.entry("id", Json.encode_i64(id)), Json.entry("result", Json.object([Json.entry("result", Json.object([Json.entry("type", Json.encode_str("string")), Json.entry("value", Json.encode_str(fake_screen_json))]))]))])
+                                            } else {
+                                                Json.object([Json.entry("id", Json.encode_i64(id)), Json.entry("result", "{}")])
+                                            }
+                                            let _ = Net.ws_send_text!(ws, reply)
+                                        },
+                                        Result.Err(_) => break,
+                                    }
+                                },
+                                Option.None => break,
+                            },
+                            Result.Err(_) => break,
+                        }
+                    }
+                    Net.ws_close!(ws)
+                },
+                Result.Err(_) => {},
+            },
+            Result.Err(_) => {},
+        }
+        seen_methods
+    }
+    let sess = match connect!("ws://127.0.0.1:${port}/devtools/page/mock") {
+        Result.Ok(s) => s,
+        Result.Err(e) => {
+            Test.fail!("cdp connect: ${e}")
+            return
+        },
+    }
+    let scr = match capture_screen!(sess) {
+        Result.Ok(s) => s,
+        Result.Err(e) => {
+            close!(sess)
+            Test.fail!("capture_screen: ${e}")
+            return
+        },
+    }
+    Test.assert_eq_str!(scr.title, "Mock Issue Tracker", "captured browser title over WS")
+    Test.assert_eq_i64!(len(scr.nodes), 2, "captured 2 live UI nodes over WS")
+    let _ = match fill_node!(sess, scr.nodes[0], "NullPointerException") {
+        Result.Ok(ok) => Test.assert_true!(ok, "fill_node succeeded"),
+        Result.Err(e) => Test.fail!("fill_node: ${e}"),
+    }
+    let _ = match click_node!(sess, scr.nodes[1]) {
+        Result.Ok(ok) => Test.assert_true!(ok, "click_node succeeded"),
+        Result.Err(e) => Test.fail!("click_node: ${e}"),
+    }
+    let _ = match press_key!(sess, "Enter") {
+        Result.Ok(ok) => Test.assert_true!(ok, "press_key succeeded"),
+        Result.Err(e) => Test.fail!("press_key: ${e}"),
+    }
+    close!(sess)
+    let methods = task_join!(srv_task)
+    // 1 capture_screen + 4 fill_node (3 mouse + 1 insertText) + 3 click_node + 2 press_key = 10 CDP frames!
+    Test.assert_eq_i64!(len(methods), 10, "sent all 10 CDP JSON-RPC commands over WebSocket")
+    Test.assert_eq_str!(methods[0], "Runtime.evaluate", "first frame is Runtime.evaluate")
+    Test.assert_eq_str!(methods[4], "Input.insertText", "fill dispatches Input.insertText")
+}

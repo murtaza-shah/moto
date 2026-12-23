@@ -1,0 +1,560 @@
+import cdp
+import core.runner_machine
+import core.ui_ncm
+import core.ui_types
+import mcp
+import os_driver
+import runner
+import std.Conv
+import std.Io
+import std.Map
+import std.Math
+import std.Os
+import std.Str
+import std.Time
+import store
+
+fn _print_help!() {
+    Io.println!("moto — Local System-1 Motor Memory & Hybrid OS + Browser NCM Automation")
+    Io.println!("")
+    Io.println!("Usage:")
+    Io.println!("  moto init                                         Initialize .moto/ store & seed example hybrid workflow")
+    Io.println!("  moto status [--cdp URL]                           Probe OS hands (clipboard/focus/hotkeys) & live Chrome CDP targets")
+    Io.println!("  moto list                                         List saved workflows & UiBrain stats")
+    Io.println!("  moto snap [--desktop | --cdp URL] [--json]        Capture live actionable Accessibility/DOM nodes")
+    Io.println!("  moto act \"<intent>\" [--click|--fill X|--press K]  Execute one live NCM-grounded browser action (with surprise guard)")
+    Io.println!("  moto run <workflow> [--cdp URL] [--var k=v] [--dry-run]  Run a hybrid OS + browser workflow live")
+    Io.println!("  moto rec <workflow> [--steps N] [--cdp URL]       Record live Chrome clicks -> train NCM online -> save workflow")
+    Io.println!("  moto resume <tape_id> --node <id> [--cdp URL]     Learn from a rescued step & resume a paused workflow")
+    Io.println!("  moto demo                                         Run offline UI-drift + 2FA surprise guardrail demo")
+    Io.println!("  moto mcp                                          Start JSON-RPC 2.0 stdio MCP server (8 tools)")
+}
+
+fn _cmd_init!(root: str) -> Result<i64, str> {
+    let db = store.open_db!(root)?
+    let wf = store.example_ticket_workflow()
+    let _ = store.save_workflow!(db, wf)?
+    let brain = store.load_brain!(db, root)
+    let _ = store.save_brain!(db, root, brain)?
+    Io.println!("moto initialized -> ${store.moto_dir(root)}/")
+    Io.println!("  seeded workflow: ${wf.name} (${len(wf.steps)} steps: static desktop/clipboard -> NCM browser)")
+    Io.println!("  brain weights:   ${store.weights_path(root)} (512->32->512 F32x4 SIMD, 128 KiB)")
+    Io.println!("  os hands:        ${os_driver.capabilities_summary!()}")
+    return Result.Ok(0)
+}
+
+fn _cmd_status!(args: [str]) -> Result<i64, str> {
+    var cdp_url = cdp.DEFAULT_CDP_HTTP
+    var i = 2
+    while i < len(args) {
+        if args[i] == "--cdp" && i + 1 < len(args) {
+            cdp_url = args[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    Io.println!("moto hands status:")
+    Io.println!("  OS hands:      ${os_driver.capabilities_summary!()}")
+    match cdp.discover_targets!(cdp_url) {
+        Result.Ok(ts) => {
+            Io.println!("  Browser (CDP): connected to ${cdp_url} (${len(ts)} target(s))")
+            for t in ts {
+                Io.println!("    - [${t.target_type}] ${t.title} (${t.url})")
+            }
+        },
+        Result.Err(_) => {
+            Io.println!("  Browser (CDP): not listening at ${cdp_url} (start Chrome with --remote-debugging-port=9222)")
+        },
+    }
+    return Result.Ok(0)
+}
+
+fn _cmd_list!(root: str) -> Result<i64, str> {
+    let db = store.open_db!(root)?
+    let wfs = store.list_workflows!(db)
+    let brain = store.load_brain!(db, root)
+    Io.println!("moto (${root}) — ${len(wfs)} workflow(s) | NCM steps=${Math.f64_to_i64(brain.step)} | AE steps=${Math.f64_to_i64(brain.ae_steps)}")
+    for wf in wfs {
+        Io.println!("  - ${wf.name} (${len(wf.steps)} steps): ${wf.description}")
+    }
+    return Result.Ok(0)
+}
+
+fn _cmd_snap!(args: [str]) -> Result<i64, str> {
+    var desktop = false
+    var as_json = false
+    var cdp_url = cdp.DEFAULT_CDP_HTTP
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "--desktop" {
+            desktop = true
+            i += 1
+        } else if a == "--json" {
+            as_json = true
+            i += 1
+        } else if a == "--cdp" && i + 1 < len(args) {
+            cdp_url = args[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let scr = if desktop {
+        os_driver.capture_desktop_screen!()?
+    } else {
+        let sess = cdp.connect_default!(cdp_url)?
+        defer cdp.close!(sess)
+        cdp.capture_screen!(sess)?
+    }
+    if as_json {
+        Io.println!(to_json(scr))
+        return Result.Ok(0)
+    }
+    let actionable = ui_types.filter_actionable_nodes(scr.nodes)
+    Io.println!("moto snap [${scr.surface}] ${scr.app} — \"${scr.title}\" (${len(actionable)} actionable node(s))")
+    if scr.url != "" {
+        Io.println!("  url: ${scr.url}")
+    }
+    for n in actionable {
+        Io.println!("  [${n.id}] <${n.role}> \"${n.label}\"  (${n.region} · ${n.ancestor_path} · ${n.x},${n.y} ${n.w}x${n.h})")
+    }
+    return Result.Ok(0)
+}
+
+fn _cmd_act!(root: str, args: [str]) -> Result<i64, str> {
+    var intent = ""
+    var action = "click"
+    var value = ""
+    var cdp_url = cdp.DEFAULT_CDP_HTTP
+    var max_surp = 60
+    var min_marg = 12
+    var i = 2
+    while i < len(args) {
+        let a = args[i]
+        if a == "--click" {
+            action = "click"
+            i += 1
+        } else if a == "--fill" && i + 1 < len(args) {
+            action = "fill"
+            value = args[i + 1]
+            i += 2
+        } else if a == "--press" && i + 1 < len(args) {
+            action = "press"
+            value = args[i + 1]
+            i += 2
+        } else if a == "--hotkey" && i + 1 < len(args) {
+            let _ = os_driver.send_hotkey!(args[i + 1])?
+            Io.println!("sent OS hotkey: ${args[i + 1]}")
+            return Result.Ok(0)
+        } else if a == "--focus" && i + 1 < len(args) {
+            let _ = os_driver.focus_app!(args[i + 1])?
+            Io.println!("focused OS app: ${args[i + 1]}")
+            return Result.Ok(0)
+        } else if a == "--cdp" && i + 1 < len(args) {
+            cdp_url = args[i + 1]
+            i += 2
+        } else if a == "--max-surprise" && i + 1 < len(args) {
+            max_surp = Conv.parse_i64(args[i + 1])?
+            i += 2
+        } else if a == "--min-margin" && i + 1 < len(args) {
+            min_marg = Conv.parse_i64(args[i + 1])?
+            i += 2
+        } else if intent == "" {
+            intent = a
+            i += 1
+        } else {
+            intent = "${intent} ${a}"
+            i += 1
+        }
+    }
+    if Str.trim(intent) == "" {
+        return Result.Err("usage: moto act \"<intent>\" [--click | --fill <text> | --press <key> | --hotkey <chord> | --focus <app>] [--cdp URL]")
+    }
+    let db = store.open_db!(root)?
+    let (gr, executed) = runner.live_browser_act!(db, root, cdp_url, intent, action, value, max_surp, min_marg)?
+    Io.println!("[${ui_types.decision_tag(gr.decision)}] executed=${executed} | surprise=${gr.surprise_pct}% | margin=${gr.margin_pct}% — ${gr.reason}")
+    for rn in gr.top_nodes {
+        Io.println!("  - [${rn.node.id}] <${rn.node.role}> \"${rn.node.label}\" (${rn.confidence_pct}% · ${rn.reason})")
+    }
+    return Result.Ok(if executed {
+        0
+    } else {
+        2
+    })
+}
+
+fn _cmd_run!(root: str, args: [str]) -> Result<i64, str> {
+    if len(args) < 3 {
+        return Result.Err("usage: moto run <workflow_name> [--cdp URL] [--var k=v] [--dry-run]")
+    }
+    let wf_name = args[2]
+    var cdp_url = cdp.DEFAULT_CDP_HTTP
+    var dry_run = false
+    var vars: Map<str, str> = Map.new()
+    var i = 3
+    while i < len(args) {
+        let a = args[i]
+        if a == "--cdp" && i + 1 < len(args) {
+            cdp_url = args[i + 1]
+            i += 2
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else if a == "--var" && i + 1 < len(args) {
+            let kv = args[i + 1]
+            let eq = Str.find(kv, "=")
+            if eq > 0 {
+                let k = Str.substr(kv, 0, eq)
+                let v = Str.substr(kv, eq + 1, len(kv) - eq - 1)
+                vars = Map.set(vars, k, v)
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let db = store.open_db!(root)?
+    let wf = match store.load_workflow!(db, wf_name) {
+        Option.Some(w) => w,
+        Option.None => return Result.Err("workflow '${wf_name}' not found (run 'moto list')"),
+    }
+    let res = runner.run_live!(db, root, wf, cdp_url, vars, dry_run)?
+    Io.println!("moto run '${wf.name}': status=${res.status} (tape #${res.tape_id})")
+    for h in res.run.ctx.history {
+        Io.println!("  [${h.decision}] ${h.step_name} -> ${if h.node_id != "" {
+            "${h.node_id} ('${h.node_label}')"
+        } else {
+            h.note
+        }}")
+    }
+    if res.status == "PAUSED_FOR_RESCUE" {
+        Io.println!("  tip: inspect screen with 'moto snap', then resume & learn via: moto resume ${res.tape_id} --node <node_id>")
+        return Result.Ok(2)
+    }
+    return Result.Ok(if res.status == "DONE" {
+        0
+    } else {
+        1
+    })
+}
+
+fn _cmd_rec!(root: str, args: [str]) -> Result<i64, str> {
+    if len(args) < 3 {
+        return Result.Err("usage: moto rec <workflow_name> [--steps N] [--cdp URL]")
+    }
+    let wf_name = args[2]
+    var n_steps = 3
+    var cdp_url = cdp.DEFAULT_CDP_HTTP
+    var i = 3
+    while i < len(args) {
+        let a = args[i]
+        if a == "--steps" && i + 1 < len(args) {
+            n_steps = Conv.parse_i64(args[i + 1])?
+            i += 2
+        } else if a == "--cdp" && i + 1 < len(args) {
+            cdp_url = args[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let db = store.open_db!(root)?
+    var brain = store.load_brain!(db, root)
+    let sess = cdp.connect_default!(cdp_url)?
+    defer cdp.close!(sess)
+    Io.println!("moto rec '${wf_name}': connected to Chrome (${n_steps} step(s)). Click each target element in the browser...")
+    var steps: [ui_types.WorkflowStep] = []
+    var recent: [ui_types.UiNode] = []
+    for si in n_steps {
+        Io.println!("  [step ${si + 1}/${n_steps}] waiting for click in Chrome...")
+        let (scr, cid, clbl) = cdp.wait_for_user_click!(sess)?
+        let intent = if clbl != "" {
+            clbl
+        } else {
+            cid
+        }
+        // Train NCM + Autoencoder online immediately from this real demonstration!
+        for _p in 2 {
+            brain = ui_ncm.observe_step(brain, scr, intent, recent, cid)
+        }
+        for n in scr.nodes {
+            if n.id == cid {
+                recent = push(recent, n)
+                break
+            }
+        }
+        steps = push(steps, ui_types.WorkflowStep {
+            name: "step_${si + 1}",
+            kind: ui_types.StepKind.UiClick,
+            intent: intent,
+            value: "",
+            var_key: "",
+            surface: "browser",
+            max_surprise_pct: 55,
+            min_margin_pct: 10,
+        })
+        Io.println!("    recorded [${cid}] \"${clbl}\" -> trained UiBrain online")
+    }
+    let wf = ui_types.Workflow {
+        name: wf_name,
+        description: "Recorded interactively from Chrome (${len(steps)} NCM-grounded steps)",
+        steps: steps,
+    }
+    let _ = store.save_workflow!(db, wf)?
+    let _ = store.save_brain!(db, root, brain)?
+    Io.println!("saved workflow '${wf_name}' and updated .moto/brain.weights!")
+    return Result.Ok(0)
+}
+
+fn _cmd_resume!(root: str, args: [str]) -> Result<i64, str> {
+    if len(args) < 3 {
+        return Result.Err("usage: moto resume <tape_id> --node <node_id> [--cdp URL]")
+    }
+    let tape_id = Conv.parse_i64(args[2])?
+    var node_id = ""
+    var cdp_url = cdp.DEFAULT_CDP_HTTP
+    var i = 3
+    while i < len(args) {
+        let a = args[i]
+        if a == "--node" && i + 1 < len(args) {
+            node_id = args[i + 1]
+            i += 2
+        } else if a == "--cdp" && i + 1 < len(args) {
+            cdp_url = args[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if node_id == "" {
+        return Result.Err("moto resume requires --node <node_id>")
+    }
+    let db = store.open_db!(root)?
+    let res = runner.resume_after_rescue!(db, root, tape_id, cdp_url, node_id)?
+    Io.println!("moto resume #${tape_id}: status=${res.status} (new tape #${res.tape_id})")
+    for h in res.run.ctx.history {
+        Io.println!("  [${h.decision}] ${h.step_name} -> ${if h.node_id != "" {
+            "${h.node_id} ('${h.node_label}')"
+        } else {
+            h.note
+        }}")
+    }
+    return Result.Ok(if res.status == "DONE" {
+        0
+    } else {
+        1
+    })
+}
+
+fn _cmd_demo!(root: str) -> Result<i64, str> {
+    let db = store.open_db!(root)?
+    let wf = store.example_ticket_workflow()
+    let _ = store.save_workflow!(db, wf)?
+    let normal_screen = ui_types.UiScreen {
+        surface: "browser",
+        app: "Chrome",
+        title: "New Issue - Linear",
+        url: "https://linear.app/team/new",
+        nodes: [ui_types.UiNode {
+            id: "search",
+            role: "textbox",
+            label: "Search issues",
+            ancestor_path: "header > navbar",
+            siblings: "Inbox Settings",
+            region: "top-left",
+            enabled: true,
+            visible: true,
+            x: 40,
+            y: 20,
+            w: 200,
+            h: 32,
+        }, ui_types.UiNode {
+            id: "title",
+            role: "textbox",
+            label: "Issue title",
+            ancestor_path: "dialog > issue-form",
+            siblings: "Description Priority",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 320,
+            y: 180,
+            w: 500,
+            h: 40,
+        }, ui_types.UiNode {
+            id: "desc",
+            role: "textbox",
+            label: "Add description...",
+            ancestor_path: "dialog > issue-form > editor",
+            siblings: "Issue title Priority Create Issue",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 320,
+            y: 240,
+            w: 500,
+            h: 180,
+        }, ui_types.UiNode {
+            id: "create",
+            role: "button",
+            label: "Create Issue",
+            ancestor_path: "dialog > issue-form > footer",
+            siblings: "Cancel Draft",
+            region: "bot-right",
+            enabled: true,
+            visible: true,
+            x: 700,
+            y: 460,
+            w: 120,
+            h: 36,
+        }],
+    }
+    var brain = ui_ncm.brain_new()
+    let t_tr0 = Time.monotonic_ns!()
+    for _i in 3 {
+        brain = ui_ncm.observe_step(brain, normal_screen, "ticket description textbox", [], "desc")
+        brain = ui_ncm.observe_step(brain, normal_screen, "create issue submit button", [normal_screen.nodes[2]], "create")
+    }
+    let tr_us = (Time.monotonic_ns!() - t_tr0) / 1000
+    let _ = store.save_brain!(db, root, brain)?
+    Io.println!("1) Learned '${wf.name}' online in ${tr_us}us -> persisted 128 KiB weights to .moto/brain.weights")
+    let drifted_screen = ui_types.UiScreen {
+        ..normal_screen,
+        nodes: [normal_screen.nodes[0], normal_screen.nodes[1], ui_types.UiNode {
+            id: "desc",
+            role: "textbox",
+            label: "Details...",
+            ancestor_path: "dialog > issue-form > editor",
+            siblings: "Issue title Priority Create Issue",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 160,
+            y: 310,
+            w: 620,
+            h: 210,
+        }, ui_types.UiNode {
+            id: "create",
+            role: "button",
+            label: "Publish Issue",
+            ancestor_path: "dialog > issue-form > footer",
+            siblings: "Cancel Draft",
+            region: "bot-right",
+            enabled: true,
+            visible: true,
+            x: 640,
+            y: 540,
+            w: 140,
+            h: 36,
+        }],
+    }
+    let t_r1 = Time.monotonic_ns!()
+    let (run1, st1) = mcp.run_workflow_dry(brain, wf, drifted_screen, "NullPointerException at parser.mz:42")
+    let r1_us = (Time.monotonic_ns!() - t_r1) / 1000
+    Io.println!("2) UI-Drift run (labels renamed + coords moved): status=${st1} in ${r1_us}us")
+    for h in run1.ctx.history {
+        Io.println!("   [${h.decision}] ${h.step_name} -> ${if h.node_id != "" {
+            "${h.node_id} ('${h.node_label}')"
+        } else {
+            h.note
+        }}")
+    }
+    let mfa_screen = ui_types.UiScreen {
+        surface: "browser",
+        app: "Chrome",
+        title: "Verify Identity - SSO 2FA",
+        url: "https://auth.sso.corp/mfa",
+        nodes: [ui_types.UiNode {
+            id: "otp",
+            role: "textbox",
+            label: "6-digit authenticator code",
+            ancestor_path: "mfa-modal > form",
+            siblings: "Resend code",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 400,
+            y: 300,
+            w: 200,
+            h: 40,
+        }, ui_types.UiNode {
+            id: "verify",
+            role: "button",
+            label: "Verify SSO",
+            ancestor_path: "mfa-modal > footer",
+            siblings: "Cancel sign in",
+            region: "center",
+            enabled: true,
+            visible: true,
+            x: 400,
+            y: 360,
+            w: 120,
+            h: 36,
+        }],
+    }
+    let (run2, st2) = mcp.run_workflow_dry(brain, wf, mfa_screen, "NullPointerException at parser.mz:42")
+    Io.println!("3) Unexpected 2FA Modal run: status=${st2} (safely halted before pasting error log!)")
+    for h in run2.ctx.history {
+        if h.decision != "PROCEED" {
+            Io.println!("   [${h.decision}] ${h.step_name} — ${h.note}")
+        }
+    }
+    return Result.Ok(0)
+}
+
+fn run!() -> Result<i64, str> {
+    let argv = Os.args!()
+    let root = Os.cwd!()
+    if len(argv) < 2 {
+        _print_help!()
+        return Result.Ok(0)
+    }
+    let sub = argv[1]
+    if sub == "init" {
+        return _cmd_init!(root)
+    }
+    if sub == "status" {
+        return _cmd_status!(argv)
+    }
+    if sub == "list" {
+        return _cmd_list!(root)
+    }
+    if sub == "snap" {
+        return _cmd_snap!(argv)
+    }
+    if sub == "act" {
+        return _cmd_act!(root, argv)
+    }
+    if sub == "run" {
+        return _cmd_run!(root, argv)
+    }
+    if sub == "rec" {
+        return _cmd_rec!(root, argv)
+    }
+    if sub == "resume" {
+        return _cmd_resume!(root, argv)
+    }
+    if sub == "demo" {
+        return _cmd_demo!(root)
+    }
+    if sub == "mcp" {
+        return mcp.serve_stdio!(root)
+    }
+    if sub == "help" || sub == "-h" || sub == "--help" {
+        _print_help!()
+        return Result.Ok(0)
+    }
+    return Result.Err("unknown subcommand '${sub}' (expected: init, status, list, snap, act, run, rec, resume, demo, mcp)")
+}
+
+fn main!() -> i64 {
+    return match run!() {
+        Result.Ok(code) => code,
+        Result.Err(e) => {
+            Io.eprintln!("moto: ${e}")
+            1
+        },
+    }
+}

@@ -1,0 +1,212 @@
+import core.ui_ncm
+import core.ui_types
+import std.Buf
+import std.Db
+import std.Fs
+import std.Map
+import std.Time
+
+// SQLite + 128 KiB int16 binary weights store under .moto/
+pub table WorkflowRow {
+    name: str primary_key,
+    description: str,
+    spec_json: str,
+    updated_ms: i64,
+}
+
+pub table TransitionRow {
+    edge_key: str primary_key,
+    weight: f64,
+}
+
+pub table RunTapeRow {
+    id: i64 primary_key,
+    workflow_name: str,
+    status: str,
+    snapshot_json: str,
+    created_ms: i64,
+}
+
+pub fn moto_dir(root: str) -> str {
+    return "${root}/.moto"
+}
+
+pub fn db_path(root: str) -> str {
+    return "${root}/.moto/moto.db"
+}
+
+pub fn weights_path(root: str) -> str {
+    return "${root}/.moto/brain.weights"
+}
+
+pub fn open_db!(root: str) -> Result<Db.Db, str> {
+    let dir = moto_dir(root)
+    if !Fs.is_dir!(dir) {
+        let _ = Fs.mkdir_all!(dir)?
+    }
+    let db = Db.open!(db_path(root))?
+    let _ = Db.exec!(db, "PRAGMA journal_mode=WAL")
+    let _ = Db.exec!(db, "PRAGMA synchronous=NORMAL")
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS WorkflowRow (name TEXT PRIMARY KEY, description TEXT NOT NULL, spec_json TEXT NOT NULL, updated_ms INTEGER NOT NULL)")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS TransitionRow (edge_key TEXT PRIMARY KEY, weight REAL NOT NULL)")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS RunTapeRow (id INTEGER PRIMARY KEY AUTOINCREMENT, workflow_name TEXT NOT NULL, status TEXT NOT NULL, snapshot_json TEXT NOT NULL, created_ms INTEGER NOT NULL)")?
+    return Result.Ok(db)
+}
+
+pub fn save_workflow!(db: Db.Db, wf: ui_types.Workflow) -> Result<bool, str> {
+    let now = Time.now_ms!()
+    let spec = to_json(wf)
+    let name = wf.name
+    let desc = wf.description
+    let existing = sql(db) { SELECT name FROM WorkflowRow WHERE name = $name }
+    if len(existing) > 0 {
+        let _ = sql(db) { UPDATE WorkflowRow SET description = $desc, spec_json = $spec, updated_ms = $now WHERE name = $name }
+    } else {
+        let _ = sql(db) { INSERT INTO WorkflowRow(name, description, spec_json, updated_ms) VALUES($name, $desc, $spec, $now) }
+    }
+    return Result.Ok(true)
+}
+
+pub fn load_workflow!(db: Db.Db, name: str) -> Option<ui_types.Workflow> {
+    let rows = sql(db) { SELECT spec_json FROM WorkflowRow WHERE name = $name }
+    if len(rows) == 0 {
+        return Option.None
+    }
+    return match from_json<ui_types.Workflow>(rows[0]) {
+        Result.Ok(wf) => Option.Some(wf),
+        Result.Err(_) => Option.None,
+    }
+}
+
+pub fn list_workflows!(db: Db.Db) -> [ui_types.Workflow] {
+    let rows = sql(db) { SELECT spec_json FROM WorkflowRow ORDER BY name }
+    var out: [ui_types.Workflow] = []
+    for raw in rows {
+        match from_json<ui_types.Workflow>(raw) {
+            Result.Ok(wf) => {
+                out = push(out, wf)
+            },
+            Result.Err(_) => {},
+        }
+    }
+    return out
+}
+
+pub fn save_brain!(db: Db.Db, root: str, b: ui_ncm.UiBrain) -> Result<bool, str> {
+    let dir = moto_dir(root)
+    if !Fs.is_dir!(dir) {
+        let _ = Fs.mkdir_all!(dir)?
+    }
+    let packed = ui_ncm.pack_weights(b)
+    let _ = Buf.u8_write_file!(weights_path(root), packed)?
+    let _ = Db.begin!(db)
+    for kv in Map.entries(b.transitions) {
+        let k = kv.0
+        let w = kv.1
+        let ex = sql(db) { SELECT edge_key FROM TransitionRow WHERE edge_key = $k }
+        if len(ex) > 0 {
+            let _ = sql(db) { UPDATE TransitionRow SET weight = $w WHERE edge_key = $k }
+        } else {
+            let _ = sql(db) { INSERT INTO TransitionRow(edge_key, weight) VALUES($k, $w) }
+        }
+    }
+    let _ = Db.commit!(db)
+    return Result.Ok(true)
+}
+
+pub fn load_brain!(db: Db.Db, root: str) -> ui_ncm.UiBrain {
+    var b = ui_ncm.brain_new()
+    let wp = weights_path(root)
+    if Fs.is_file!(wp) {
+        match Buf.u8_read_file!(wp) {
+            Result.Ok(raw) => {
+                let (loaded, ok) = ui_ncm.unpack_weights(b, raw)
+                if ok {
+                    b = loaded
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    let rows = sql(db) { SELECT * FROM TransitionRow }
+    var trs = b.transitions
+    for r in rows {
+        trs = Map.set(trs, r.edge_key, r.weight)
+    }
+    return ui_ncm.UiBrain {
+        ..b,
+        transitions: trs,
+    }
+}
+
+pub fn record_run_snapshot!(db: Db.Db, workflow_name: str, status: str, snap_json: str) -> i64 {
+    let now = Time.now_ms!()
+    let _ = sql(db) { INSERT INTO RunTapeRow(workflow_name, status, snapshot_json, created_ms) VALUES($workflow_name, $status, $snap_json, $now) }
+    let ids = sql(db) { SELECT id FROM RunTapeRow ORDER BY id DESC LIMIT 1 }
+    if len(ids) > 0 {
+        return ids[0]
+    }
+    return 0
+}
+
+pub fn load_run_snapshot!(db: Db.Db, tape_id: i64) -> Option<str> {
+    let rows = sql(db) { SELECT snapshot_json FROM RunTapeRow WHERE id = $tape_id }
+    if len(rows) > 0 {
+        return Option.Some(rows[0])
+    }
+    return Option.None
+}
+
+// Seed example hybrid workflow: static editor hotkey + clipboard -> NCM-grounded browser ticket form!
+pub fn example_ticket_workflow() -> ui_types.Workflow {
+    return ui_types.Workflow {
+        name: "file-bug-ticket",
+        description: "Copy latest error log from editor via static hotkeys/clipboard, then ground & fill browser ticket form via F32x4 SIMD NCM.",
+        steps: [ui_types.WorkflowStep {
+            name: "focus_editor",
+            kind: ui_types.StepKind.FocusApp,
+            intent: "focus dew editor window",
+            value: "dew",
+            var_key: "",
+            surface: "desktop",
+            max_surprise_pct: 60,
+            min_margin_pct: 10,
+        }, ui_types.WorkflowStep {
+            name: "copy_error_log",
+            kind: ui_types.StepKind.ClipboardRead,
+            intent: "capture copied error log from clipboard",
+            value: "",
+            var_key: "error_log",
+            surface: "desktop",
+            max_surprise_pct: 60,
+            min_margin_pct: 10,
+        }, ui_types.WorkflowStep {
+            name: "focus_browser",
+            kind: ui_types.StepKind.FocusApp,
+            intent: "switch to browser ticket tracker",
+            value: "Chrome",
+            var_key: "",
+            surface: "desktop",
+            max_surprise_pct: 60,
+            min_margin_pct: 10,
+        }, ui_types.WorkflowStep {
+            name: "fill_description",
+            kind: ui_types.StepKind.UiFill,
+            intent: "ticket description textbox",
+            value: "",
+            var_key: "error_log",
+            surface: "browser",
+            max_surprise_pct: 55,
+            min_margin_pct: 10,
+        }, ui_types.WorkflowStep {
+            name: "submit_ticket",
+            kind: ui_types.StepKind.UiClick,
+            intent: "create issue submit button",
+            value: "",
+            var_key: "",
+            surface: "browser",
+            max_surprise_pct: 55,
+            min_margin_pct: 10,
+        }],
+    }
+}
